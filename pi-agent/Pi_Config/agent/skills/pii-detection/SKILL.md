@@ -5,7 +5,7 @@ description: Audit logs, datasets, emails, and code for PII (names, emails, phon
 
 # PII & Sensitive Data Detection Reference
 
-Automated discovery and classification of Personally Identifiable Information (PII) across logs, emails, customer tickets, JSON/CSV datasets, and git repositories using the **`openai/privacy-filter`** 128K-context token classification model, **DuckDB SQL**, and **ripgrep (`rg`)**.
+Automated discovery and classification of Personally Identifiable Information (PII) across logs, emails, customer tickets, JSON/CSV datasets, and git repositories using the **`openai/privacy-filter`** token classification model (streaming JSONL to `stdout`), **DuckDB SQL**, and **ripgrep (`rg`)**.
 
 ---
 
@@ -13,7 +13,7 @@ Automated discovery and classification of Personally Identifiable Information (P
 
 | Tool / Fast-Path | Operational Role & Capabilities | Safety Protocol / Circuit Breaker |
 | :--- | :--- | :--- |
-| **`uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py`** | Whole-document contextual scanner (`-C 1`, stdin `-`, CSV/JSONL export, CUDA/XPU/MPS/CPU) | Primary triage command for unstructured text, emails, and files (<400 KB); uses 8K-token sliding window (`stride=128`). |
+| **`uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py`** | Streams 1 JSONL finding per line to `stdout`; diagnostics/summary to `stderr` | Primary triage command for text, emails, and files (<400 KB); uses 8K-token sliding window (`stride=128`). |
 | **Model Verification** | Typosquatted Hugging Face forks can execute malicious payloads | Use strictly the official upstream model: `openai/privacy-filter`. |
 | **Offline / Memory Fallback** | 1.5B weights require HF cache/network and ~3–6 GB RAM | If `pii_scan.py` fails to load, immediately switch to Stage 1 (DuckDB) + Stage 2 (`rg`). |
 | **Large Tabular Zero-Ingest** | Multi-megabyte CSV/Parquet dumps exceed single-pass ML context | Use DuckDB SQL regex scans first, or pipe `rg` candidate slices into `pii_scan.py -`. |
@@ -28,7 +28,7 @@ Automated discovery and classification of Personally Identifiable Information (P
 | :--- | :--- | :--- | :--- |
 | **Stage 1: DuckDB SQL Triage** | Tabular Pattern Matching | `duckdb -markdown -bail -c "SELECT ..."` | High-speed identification of SSN, Credit Card, and Email columns. |
 | **Stage 2: Ripgrep Pre-Filter** | Raw Code & Compressed Log Scan | `rg -n -C 1 -e "REGEX" TARGET_DIR` | Rapid candidate line filtering across gigabytes of raw source text. |
-| **Stage 3: Deep Privacy-Filter** | Whole-Document Contextual Scan | `uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py TARGET_DIR` | Sliding 8K-token bidirectional detection (`stride=128`) of names, multi-line addresses, URLs, and medical dates. |
+| **Stage 3: Deep Privacy-Filter** | Contextual JSONL Stream Scan | `uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py TARGET_DIR` | Sliding 8K-token bidirectional detection (`stride=128`) of names, multi-line addresses, URLs, and medical dates. |
 
 ---
 
@@ -45,7 +45,7 @@ Automated discovery and classification of Personally Identifiable Information (P
 | **`PRIVATE_URL`** | Personal URLs, user profile links, client IPs | `https://portal.example.net/users/j_mercer`, `203.0.113.42` |
 | **`SECRET`** | Leaked bearer tokens, API keys, passwords | JWT headers, API tokens, private key anchors. |
 
-Key `pii_scan.py` flags: `-C N` (context lines, default `1`), `--min-confidence 0.75`, `--max-tokens 8192`, `--limit 50` (`0` unlimited), `-q` (per-file summary), `--exclude-categories CATS`, `--output-csv FILE`, `--output-jsonl FILE`, `--local-files-only`, `--fail-on-findings` (exit `2`), and `-` (read stdin).
+Key `pii_scan.py` flags: `-C N` (`context_before`/`context_after` lines, default `1`; `0` omits), `--min-confidence 0.75`, `--exclude-categories CATS`, `--max-tokens 8192`, `--max-file-kb 400`, `--device auto|cpu|cuda|xpu|mps`, and `-` (read stdin).
 
 ---
 
@@ -59,14 +59,33 @@ WHERE regexp_matches(concat_ws(' ', *COLUMNS(*)), '\b\d{3}-\d{2}-\d{4}\b|\b(?:\d
 LIMIT 20;
 "
 
-# Stage 2 -> Stage 3 Pipe: Ripgrep pre-filter piped directly into pii_scan.py via stdin
-rg -n -C 1 -e "\b\d{3}-\d{2}-\d{4}\b" -e "[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}" logs/ | uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py - --exclude-categories PRIVATE_DATE
+# Stage 2 -> Stage 3 Pipe: Ripgrep pre-filter -> pii_scan.py (JSONL) -> bounded jq view
+rg -n -C 1 -e "\b\d{3}-\d{2}-\d{4}\b" -e "[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}" logs/ | uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py - --exclude-categories PRIVATE_DATE | jq -c '{line_num, category, text}' | head -n 25
 
-# Stage 3: Whole-document scan with summary or CSV export
-uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py exports/support_tickets/ -C 1 --min-confidence 0.85 --output-csv findings.csv
-wc -l findings.csv
+# Stage 3: Save full JSONL stream, count rows, or convert to CSV via mlr
+uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py exports/support_tickets/ --min-confidence 0.85 > findings.jsonl
+wc -l findings.jsonl
+mlr --ijsonl --ocsv cat findings.jsonl > findings.csv
 
-# Binary Docs (PDF/DOCX): Convert via docling (--to chunks preserves section headers on long docs), then scan
+# Binary Docs (PDF/DOCX): Convert via docling (--to chunks preserves section headers), then scan
 docling ./contracts --output ./extracted --to chunks --no-ocr --image-export-mode placeholder
-uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py ./extracted --output-csv doc_findings.csv
+uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py ./extracted > doc_findings.jsonl
+```
+
+---
+
+## 5. Appendix: GPU Verification & Recovery (NVIDIA / AMD / Intel / Apple)
+
+`pii_scan.py` uses system `uv` Python's `torch` and `transformers` (auto-reexecing out of project `.venv`s) across NVIDIA CUDA, AMD ROCm (via HIP `cuda`), Intel Arc/XPU (`xpu`), and Apple Silicon (`mps`). Verify and restore GPU acceleration:
+
+```bash
+# 1. Verify system UV Python torch build (expect cuda_or_rocm, xpu, or mps to be True)
+UV_PY="$(uv python find --managed-python)"
+"$UV_PY" -c "import torch, transformers; print('torch:', torch.__version__, 'cuda_or_rocm:', torch.cuda.is_available(), 'xpu:', hasattr(torch, 'xpu') and torch.xpu.is_available(), 'mps:', hasattr(torch.backends, 'mps') and torch.backends.mps.is_available(), 'transformers:', transformers.__version__)"
+
+# 2. If all GPU flags are False, reinstall with auto-detected GPU backend (or pin: cu128 | rocm6.4 [AMD Linux] | xpu [Intel Arc Win/Linux])
+uv pip install --python 3.13 --system --break-system-packages --reinstall --torch-backend=auto -U torch transformers
+
+# 3. Live smoke test (confirm stderr logs device=cuda, device=xpu, or device=mps; note AMD Windows without ROCm falls back to cpu)
+echo "Contact Alice Smith at alice.smith@example.com" | uv run ~/.pi/agent/skills/pii-detection/scripts/pii_scan.py -
 ```

@@ -837,6 +837,13 @@ Pre-install global essential libraries for AI agents & general scripts:
 
 ```powershell
 uv pip install --python 3.13 --system --break-system-packages -U requests httpx beautifulsoup4 lxml pandas numpy pillow pyyaml python-dotenv pydantic tqdm openpyxl duckdb orjson rich loguru pefile scikit-learn fastembed msoffcrypto-tool
+
+# Install GPU-accelerated PyTorch + Transformers into system UV Python 3.13
+# --torch-backend=auto detects NVIDIA (CUDA), Intel Arc (XPU), or AMD (ROCm where supported; CPU fallback on Windows AMD without ROCm)
+uv pip install --python 3.13 --system --break-system-packages --torch-backend=auto -U torch transformers
+
+# Verify system UV Python GPU detection (NVIDIA CUDA / AMD ROCm / Intel XPU):
+& (uv python find 3.13) -c "import torch, transformers; print('torch:', torch.__version__, '| cuda/rocm:', torch.cuda.is_available(), '| xpu:', hasattr(torch, 'xpu') and torch.xpu.is_available(), '| transformers:', transformers.__version__)"
 ```
 
 Install global CLI tools to PATH:
@@ -855,26 +862,18 @@ uv tool install flare-capa
 uv tool install pdfx
 uv tool install apprise
 uv tool install yt-dl
-uv tool install docling
 
-# --- OPTIONAL: Enable GPU Acceleration for Docling ---
-
-# Option A: NVIDIA GPU (CUDA) - Required for fast local OCR & VLM pipelines
-uv pip install torch torchvision --reinstall --index-url https://download.pytorch.org/whl/cu128 --python "$env:APPDATA\uv\tools\docling\Scripts\python.exe"
-uv pip uninstall onnxruntime --python "$env:APPDATA\uv\tools\docling\Scripts\python.exe"
-uv pip install onnxruntime-gpu --python "$env:APPDATA\uv\tools\docling\Scripts\python.exe"
+# --- Docling with GPU Acceleration + Outlook .msg Support ---
+# Option A: NVIDIA GPU (CUDA + onnxruntime-gpu)
+uv tool install --torch-backend=auto --with onnxruntime-gpu --with "extract-msg>=0.55" docling
 uv pip install triton-windows flash-linear-attention --python "$env:APPDATA\uv\tools\docling\Scripts\python.exe"
 
-# Verify GPU detection (CUDA):
-& "$env:APPDATA\uv\tools\docling\Scripts\python.exe" -c "import torch; ok = torch.cuda.is_available(); dev = torch.cuda.get_device_name(0) if ok else None; print(f'CUDA Available: {ok} | Device: {dev}')"
+# Option B: AMD / Intel GPU on Windows (DirectML for ONNX OCR + auto XPU/ROCm PyTorch; Intel can also use onnxruntime-openvino)
+# uv tool install --torch-backend=auto --with onnxruntime-directml --with "extract-msg>=0.55" docling
+# uv pip install flash-linear-attention --python "$env:APPDATA\uv\tools\docling\Scripts\python.exe"
 
-# Option B: AMD/Intel GPU (DirectML) - Acceleration for standard OCR/layout models
-uv pip uninstall onnxruntime onnxruntime-gpu --python "$env:APPDATA\uv\tools\docling\Scripts\python.exe"
-uv pip install onnxruntime-directml --python "$env:APPDATA\uv\tools\docling\Scripts\python.exe"
-uv pip install flash-linear-attention --python "$env:APPDATA\uv\tools\docling\Scripts\python.exe"
-
-# Verify GPU detection (DirectML):
-& "$env:APPDATA\uv\tools\docling\Scripts\python.exe" -c 'import onnxruntime as ort; print("Available Providers:", ort.get_available_providers()); print("DML Ready:", "DmlExecutionProvider" in ort.get_available_providers())'
+# Verify Docling GPU detection (NVIDIA CUDA / AMD ROCm / Intel XPU + ONNXRuntime providers):
+& "$env:APPDATA\uv\tools\docling\Scripts\python.exe" -c "import torch, onnxruntime as ort; from docling.utils.accelerator_utils import decide_device; print('torch:', torch.__version__, '| cuda/rocm:', torch.cuda.is_available(), '| xpu:', hasattr(torch, 'xpu') and torch.xpu.is_available(), '| decide:', decide_device('auto'), '| ort:', ort.get_available_providers())"
 ```
 
 ## OpenSCAD and BOSL2 Setup
