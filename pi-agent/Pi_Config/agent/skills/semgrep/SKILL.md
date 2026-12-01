@@ -3,74 +3,85 @@ name: semgrep
 description: Multi-language SAST, custom YAML rule authoring, taint tracking, and OWASP/CWE security auditing (e.g. semgrep scan --config auto --json -q TARGET).
 ---
 
-# Semgrep SAST & Security Linting Capabilities Reference
+# Semgrep SAST, Custom YAML Rules & Taint Tracking
 
-Multi-language AST-based static application security testing (SAST) and code quality scanner. Analyzes syntax trees across 30+ languages (Python, TypeScript, JavaScript, Go, Java, Rust, C#, C++, Ruby, PHP) using declarative semantic rules matching real code syntax.
+Multi-language AST-based static application security testing (SAST) and taint analyzer across 30+ languages (Python, TypeScript, JavaScript, Go, Java, Rust, C#, C++, Ruby, PHP). Runs natively on Windows, macOS, and Linux without requiring WSL or Docker.
 
 ---
 
-## 1. Execution Primitives, Fast-Paths & Circuit Breakers
+## 1. Execution Primitives, Better-Fit Redirects & Circuit Breakers
 
-| Primitive / Trap | Operational Hazard & Behavior | Required Affirmative Protocol |
+| Primitive / Redirect / Trap | Operational Hazard & Behavior | Required Affirmative Protocol |
 | :--- | :--- | :--- |
-| **Interactive Login Hang** | Running `semgrep login` prompts for stdin or spawns an interactive browser, hanging subshells | Use unauthenticated `semgrep scan` or export `SEMGREP_APP_TOKEN` for CI |
-| **Findings Exit Code 1** | Passing `--error` causes Semgrep to exit code 1 when findings are present | Capture findings safely: append check for exit code 1 in shell commands (see Section 4) |
-| **Air-Gapped Network Calls** | `--config auto` calls remote Semgrep servers over the network | In offline or locked down environments, use local rules: `semgrep scan --config ./rules/` with `--metrics=off` |
-| **Destructive Autofix Hazard** | Running `--autofix` on uncommitted git trees can introduce syntax corruption | Preview diffs first with `semgrep scan --dryrun`, or verify clean `git status` prior to `--autofix` |
-| **SCA Scope Confusion** | Semgrep scans source code AST, not third-party manifest dependencies | Use **`snyk`** (`snyk test`) for package manifest dependency CVE scanning |
+| **Better-Fit: SCA / CVEs** | Semgrep scans source ASTs, not third-party manifest lockfiles | Use `snyk` (`snyk test --json`) for package dependency CVEs, containers, and IaC manifests. |
+| **Better-Fit: Live Secrets** | Registry `p/secrets` detects patterns without live key verification | Use `secret-scanning` (`trufflehog filesystem . --results=verified`) for live-verified credentials. |
+| **Better-Fit: Bulk Rewrites** | Semgrep rules add overhead for fast syntax-only code transforms | Use `ast-grep` (`ast-grep run -p PATTERN -r REWRITE -U`) for fast structural code rewrites. |
+| **Auto vs Registry Config** | `--config auto` sends project URL/stack metadata to log in to Registry and fails when metrics are off | Prefer explicit packs (`--config p/default`) or local YAML (`--config ./rules/ --metrics=off`) for deterministic or air-gapped scans. |
+| **Interactive Login & Auth** | Interactive login prompts stdin/browser and hangs subshells; unauthenticated JSON omits `lines` | Run unauthenticated `semgrep scan` for local/public rules, or export `SEMGREP_APP_TOKEN` in CI for private rules. |
+| **Findings Exit Code 1** | With `--error`, exit `1` means findings matched while exit `2`+ means fatal error | Handle exit `0`/`1` explicitly: POSIX `\|\| [ $? -eq 1 ]`; PowerShell check `$LASTEXITCODE -in 0,1`. |
+| **Windows Native & Quoting** | Native Windows CLI runs without WSL/Docker (parallelism capped to 1 job); PowerShell expands double-quoted metavariables | Run `semgrep` directly in PowerShell; single-quote `--pattern 'db.query($SQL)'` and set `$env:SEMGREP_SEND_METRICS='off'` offline. |
+| **Destructive Autofix** | `--autofix` rewrites files in place; `--dryrun` alone without `--autofix` does nothing | Preview patches safely with `semgrep scan --autofix --dryrun` on a clean git tree before applying `--autofix`. |
 
 ---
 
-## 2. Official Ruleset Registry & Scan Packs Matrix
+## 2. Ruleset Packs, Custom YAML & Taint Rules
 
-Combine packs using multiple `--config` arguments:
+Combine multiple packs or local YAML files by repeating `--config`:
 
 | Ruleset Pack | CLI Target (`--config`) | Target Language / Domain & Capabilities |
 | :--- | :--- | :--- |
-| **Curated Baseline** | `p/default` | High-signal, low-false-positive multi-language security baseline. |
-| **OWASP Top 10** | `p/owasp-top-ten` | Web application vulnerabilities (SQLi, SSRF, IDOR, XSS, Broken Auth). |
+| **Curated Baseline** | `p/default` | Static, high-signal multi-language baseline (predictable alternative to `--config auto`). |
+| **OWASP Top 10** | `p/owasp-top-ten` | Web vulnerabilities (SQLi, SSRF, IDOR, XSS, Broken Auth). |
 | **CWE Top 25** | `p/cwe-top-25` | MITRE most dangerous software weakness patterns. |
-| **Security Audit** | `p/security-audit` | Deep audit rules for comprehensive security and cryptographic reviews. |
-| **Python / Bandit** | `p/bandit` | Full 1-to-1 AST replacement for legacy Python `bandit` linter. |
-| **Secrets (Local)** | `p/secrets` | High-entropy credential scanning for exposed API keys and tokens. |
-| **TypeScript / Web** | `p/typescript`, `p/react` | DOM XSS, prototype pollution, Node.js security, SSR vulnerabilities. |
-| **Go** | `p/golang` | Goroutine leaks, context cancellation, SQLi, and crypto flaws. |
-| **IaC / Containers** | `p/dockerfile`, `p/terraform` | Container hardening, root user alerts, and cloud infrastructure misconfigurations. |
+| **Security Audit** | `p/security-audit` | Deep security and cryptographic audit rules. |
+| **Python / Bandit** | `p/bandit` | AST replacement for legacy Python `bandit` checks. |
+| **Secrets (Pattern-Only)** | `p/secrets` | Local pattern/entropy scan (use `secret-scanning` for live verification). |
+| **TypeScript / Web** | `p/typescript`, `p/react` | DOM XSS, prototype pollution, Node.js, and SSR flaws. |
+| **Go** | `p/golang` | Goroutine leaks, context handling, SQLi, and crypto flaws. |
+| **IaC / Containers** | `p/dockerfile`, `p/terraform` | Container hardening and cloud infrastructure misconfigurations. |
+
+- **Custom YAML Rules**: Define `rules:` with `id`, `languages`, `severity`, `message`, AST combinators (`pattern`, `patterns`, `pattern-either`, `pattern-not`, `pattern-inside`, `metavariable-regex`, `focus-metavariable`), and optional `fix`. Validate via `semgrep validate rules/` and unit-test via `semgrep test rules/` (`# ruleid:` / `# ok:`).
+- **Taint Tracking**: Set `mode: taint` with `pattern-sources`, `pattern-sinks`, `pattern-sanitizers`, and optional `pattern-propagators`; pass `--dataflow-traces` to print source-to-sink paths in text or SARIF output. Full schemas and tested YAML templates: [references/custom_rules.md](references/custom_rules.md).
 
 ---
 
 ## 3. Scan Execution, Autofix & Output Flags Matrix
 
-| Configuration | Flag / Parameter | Values / Syntax | Purpose / Behavioral Rule |
+| Category | Flag / Parameter | Values / Syntax | Purpose / Behavioral Rule |
 | :--- | :--- | :--- | :--- |
-| **Rule Source** | `--config RULE_TARGET` | `p/default`, `p/security-audit`, `./rules/` | Rule source (registry pack, local directory/file, or URL). |
-| **Automated Fixes** | `--autofix` | In-place write | Applies AST-safe replacement patches defined in matching rules. |
-| | `--dryrun` | Terminal preview | Previews suggested code diffs without touching files on disk. |
-| **Severity Filter** | `--severity` | `ERROR`, `WARNING`, `INFO` | Restricts findings to specified severity levels. |
-| **Structured Output**| `--json-output` | `OUTPUT_JSON` | Emits complete AST findings JSON to disk without polluting stdout. |
-| | `--sarif-output` | `OUTPUT_SARIF` | Emits standard SARIF report for GitHub Code Scanning / IDE ingestion. |
-| **CI Failure Gate** | `--error` | Flag | Exits with non-zero exit code `1` if blocking findings match. |
-| **File Filtering** | `--include`, `--exclude` | Glob patterns (`"src/**"`, `"vendor/**"`) | Includes or excludes specific file trees (respects `.gitignore`). |
-| **Baseline Diff** | `--baseline-commit` | `COMMIT_SHA` | Scans only code changed since the specified git reference. |
-| **Privacy / Telemetry**| `--metrics=off` | Flag (or `SEMGREP_SEND_METRICS=off`) | Disables telemetry pingbacks for air-gapped environments. |
+| **Rule Source** | `-c`, `--config` | `p/default`, `./rules/` | Registry pack, local YAML file/dir, or URL (repeatable). |
+| **Ad-hoc Search** | `-e`, `--pattern`, `-l` | `'db.query($SQL)'`, `--lang ts` | Single-pattern AST search without a YAML rule (`--lang` required). |
+| **Quiet Output** | `-q`, `--quiet` | Flag | Suppresses banner, status boxes, and summary; emits findings only. |
+| **JSON Output** | `--json` | Stdout stream | Prints structured JSON to stdout for piping to `jq` (pair with `-q`). |
+| **JSON File** | `--json-output` | `FILE.json` | Writes full JSON findings to disk while keeping text output on stdout. |
+| **SARIF Output** | `--sarif-output` | `FILE.sarif` | Writes SARIF report for GitHub Code Scanning, IDEs, and taint traces. |
+| **Taint Traces** | `--dataflow-traces` | Flag | Explains non-local source-to-sink hops for `mode: taint` (text and SARIF only). |
+| **Automated Fixes** | `--autofix`, `--dryrun` | In-place / preview | Applies rule `fix:` patches; combine `--autofix --dryrun` to preview diffs safely. |
+| **Severity Filter** | `--severity` | `ERROR`, `WARNING`, `INFO` | Restricts reported findings to matching severities (repeatable). |
+| **CI Failure Gate** | `--error` | Flag | Exits `1` when blocking findings exist (`0` clean, `2`+ fatal error). |
+| **File Filtering** | `--include`, `--exclude` | Glob (`"src/**"`, `"vendor/**"`) | Filters target paths with gitignore-style globs alongside `.semgrepignore`. |
+| **Ignore Override** | `--no-git-ignore` | Flag | Disables `.gitignore` filtering so gitignored files and submodules are scanned. |
+| **Baseline Diff** | `--baseline-commit` | `COMMIT_SHA` | Reports only findings introduced since the given git commit (requires clean tree). |
+| **Privacy / Offline** | `--metrics=off` | Flag (`SEMGREP_SEND_METRICS=off`) | Disables telemetry pingbacks; pair with local `--config ./rules/` offline. |
 
 ---
 
 ## 4. High-Leverage Composite Examples
 
 ```bash
-# Stage 1: Multi-pack security audit with SARIF output and CI gate handling
-semgrep scan \
-  --config p/owasp-top-ten \
-  --config p/secrets \
-  --severity ERROR \
-  --sarif-output=semgrep.sarif \
-  --error || [ $? -eq 1 ]
+# 1. Multi-pack audit with SARIF output and POSIX CI exit-code 1 handling
+semgrep scan --config p/owasp-top-ten --config p/default --severity ERROR --sarif-output=semgrep.sarif --error src/ || [ $? -eq 1 ]
 
-# Stage 2: Targeted Python security scan with dry-run patch preview
-semgrep scan --config p/bandit --config p/python --dryrun src/
+# 2. Validate, unit-test, and execute custom YAML + taint rules offline with dataflow traces
+SEMGREP_SEND_METRICS=off semgrep validate rules/ && SEMGREP_SEND_METRICS=off semgrep test rules/
+semgrep scan --config rules/ --dataflow-traces --metrics=off src/
 
-# Stage 3: Ad-hoc pattern search detecting raw unsanitized SQL executions with finding count verification
-semgrep scan --pattern 'db.query($SQL)' --lang ts --json-output=findings.json src/
-jq '.results | length' findings.json
+# 3. Ad-hoc AST search emitting quiet JSON to stdout and counting hits with jq
+semgrep scan --pattern 'db.query($SQL)' --lang ts --json -q --metrics=off src/ | jq '{count: (.results | length), files: ([.results[].path] | unique)}'
+```
+
+```powershell
+# 4. Windows PowerShell: safe autofix preview + exit-code 1 handling (single-quote $VAR patterns)
+semgrep scan --config rules/ --autofix --dryrun --error -q --metrics=off src/
+if ($LASTEXITCODE -notin 0, 1) { throw "Semgrep fatal error: exit $LASTEXITCODE" }
 ```

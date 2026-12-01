@@ -93,14 +93,14 @@ node "$HOME\.pi\agent\skills\image-prompt-builder\benchmarking\swarm_generate.mj
 |---|---|---|
 | **K2-01** | **Multi-Actor Spatial Partitioning** | *Cafe Architect vs. Barista:* Left-to-right division, zero wardrobe bleed, independent tools. |
 | **K2-02** | **FACS Facial Micro-Mechanics** | *Master Watchmaker:* Action Units (AU1+AU4 brow pinch, AU7 lid tension), unretouched pores. |
-| **K2-03** | **Kinetic Action & Shutter Freeze** | *Equestrian Hurdle Jump:* $1/2000\text{s}$ shutter speed freeze, airborne water droplets, bent-knee contrapposto. |
+| **K2-03** | **Kinetic Action & Shutter Freeze** | *Equestrian Hurdle Jump:* 1/2000s shutter speed freeze, airborne water droplets, bent-knee contrapposto. |
 | **K2-04** | **Macro Tactile Grip & Resistance** | *Jeweler Emerald Prong Setting:* Fingertip pulp deformation, mechanical prong resistance. |
 | **K2-05** | **Dual Kelvin Temperature Contrast** | *Ceramics Studio:* 5000K diffuse window daylight vs. 2800K incandescent tungsten pool. |
 | **K2-06** | **3-Plane Optical Depth Staging** | *Tokyo Rain Fashion:* Defocused foreground rain-streaked glass, razor-sharp model, circular bokeh. |
 | **K2-07** | **Weathered Material Physics** | *Blacksmith Anvil:* Pitted cast iron, charred hickory handles, scuffed leather, 1800K slag sparks. |
 | **K2-08** | **Atmospheric Volumetric Light** | *Alpine Botanist Dawn:* Volumetric Tyndall light rays slicing through cool mountain mist. |
 | **K2-09** | **Surface Contact Mechanics** | *Arctic Explorer Footing:* Heavy boot treads compacting fresh snow with deep occlusion shadows. |
-| **K2-10** | **Occupational 3-Plane Crew** | *Aircraft Hangar Crew:* 3 concurrent roles across 3 depth planes (mechanic $\rightarrow$ avionics tech $\rightarrow$ supervisor). |
+| **K2-10** | **Occupational 3-Plane Crew** | *Aircraft Hangar Crew:* 3 concurrent roles across 3 depth planes (mechanic → avionics tech → supervisor). |
 
 ---
 
@@ -128,7 +128,7 @@ node "$HOME\.pi\agent\skills\image-prompt-builder\benchmarking\swarm_generate.mj
 | Dimension | Evaluation Standard & Failure Criteria |
 |---|---|
 | **1. Colloquial vs Clinical Jargon** | **PASS:** Uses natural terms (fingertips, knuckles, brow).<br>**FAIL:** Contains Latin jargon (distal phalanges, AU-only). |
-| **2. Repetition & Tag Blacklist** | **PASS:** Zero Danbooru tags repeated in Anima prose.<br>**FAIL:** Echoes tags word-for-word or repeats nouns $\ge 3$ times. |
+| **2. Repetition & Tag Blacklist** | **PASS:** Zero Danbooru tags repeated in Anima prose.<br>**FAIL:** Echoes tags word-for-word or repeats nouns ≥ 3 times. |
 | **3. Token & Word Budget** | **PASS:** Adheres to tiered budget: **45–65 words** (Turbo/Anime), **60–80 words** (RAW/Base), **85–110 words** (Multi-Actor).<br>**FAIL:** Bloated prompts exceeding budget or containing filler fluff. |
 | **4. Anti-Split-Screen Positive Syntax** | **PASS:** Uses natural environmental anchors (left sofa, table on right). Zero meta words (segmented, split).<br>**FAIL:** Contains "segmented into", "split into sections". |
 | **5. Open-Ended Narrative Artistry** | **PASS:** Reads like a coherent cinematic film note.<br>**FAIL:** Stitched-together comma-separated rule list. |
@@ -160,7 +160,7 @@ When running benchmarks to refine skill documents:
    ```
 2. **Audit Scorecard:** Record detected weaknesses in Layer 1 (prompt text) and Layer 2 (visual PNGs).
 3. **Apply Targeted Fixes:**
-   * For vocabulary/repetition: Edit [`SKILL.md`](../SKILL.md) Pass 2.
+   * For vocabulary/repetition: Edit [`SKILL.md`](../SKILL.md) Section 1.
    * For photorealism / Krea 2: Edit [`references/krea2.md`](../references/krea2.md).
    * For anime cel lineart / tags: Edit [`references/anima.md`](../references/anima.md).
 4. **Re-Run & Verify:** Re-execute the benchmark to confirm the before-vs-after improvement.

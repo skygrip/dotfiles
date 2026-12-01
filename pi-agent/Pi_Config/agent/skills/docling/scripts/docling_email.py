@@ -660,6 +660,67 @@ def _image_dimensions(data: bytes) -> tuple[int, int] | None:
         return None
 
 
+def _ocr_texts_to_html(ocr_doc: Any) -> str | None:
+    """Rebuild an HTML fragment from OCR text items that Docling's export dropped.
+
+    Docling's layout model sometimes labels an entire screenshot a PICTURE cluster and
+    attaches the OCR TextCells to it, so export_to_markdown()/export_to_html() emit only
+    an image placeholder even though the OCR stage read the text with high confidence.
+    Recovers those text items in reading order, joining cells that share a row so tabular
+    screenshots stay readable.
+    """
+    texts = list(getattr(ocr_doc, "texts", None) or [])
+    if not texts:
+        return None
+
+    positioned: list[tuple[float, float, float, int, str]] = []
+    unpositioned: list[str] = []
+    for index, item in enumerate(texts):
+        text = (getattr(item, "text", "") or "").strip()
+        if not text:
+            continue
+        bbox = None
+        for prov in getattr(item, "prov", None) or []:
+            bbox = getattr(prov, "bbox", None)
+            if bbox is not None:
+                break
+        if bbox is None:
+            unpositioned.append(text)
+            continue
+        origin_obj = getattr(bbox, "coord_origin", None)
+        origin = str(getattr(origin_obj, "value", origin_obj) or "").upper()
+        # BOTTOMLEFT grows upward, so negate to get a top-down reading order.
+        top = -float(bbox.t) if origin == "BOTTOMLEFT" else float(bbox.t)
+        height = abs(float(bbox.b) - float(bbox.t))
+        positioned.append((top, float(bbox.l), height, index, text))
+
+    if not positioned and not unpositioned:
+        return None
+
+    positioned.sort(key=lambda r: (r[0], r[1], r[3]))
+    rows: list[list[tuple[float, int, str]]] = []
+    row_top: float | None = None
+    row_tol: float = 6.0
+    for top, left, height, index, text in positioned:
+        tol = max(6.0, 0.5 * height)
+        if row_top is None or abs(top - row_top) > max(row_tol, tol):
+            rows.append([(left, index, text)])
+            row_top = top
+            row_tol = tol
+        else:
+            rows[-1].append((left, index, text))
+            row_tol = max(row_tol, tol)
+
+    parts: list[str] = []
+    for row in rows:
+        row.sort(key=lambda c: (c[0], c[1]))
+        cells = [html_lib.escape(c[2]) for c in row]
+        parts.append("<p>" + (" | ".join(cells) if len(cells) > 1 else cells[0]) + "</p>")
+    for text in unpositioned:
+        parts.append(f"<p>{html_lib.escape(text)}</p>")
+    return "<html><body>" + "".join(parts) + "</body></html>"
+
+
 def _ocr_image_to_html(
     data: bytes,
     filename: str,
@@ -680,10 +741,12 @@ def _ocr_image_to_html(
         ocr_doc = res.document
         plain_check = ocr_doc.export_to_markdown(image_mode=ImageRefMode.PLACEHOLDER)
         plain_clean = re.sub(r"<!--\s*image\s*-->", "", plain_check).strip()
-        if not plain_clean:
-            return None
-
-        raw_html = ocr_doc.export_to_html(image_mode=ImageRefMode.PLACEHOLDER)
+        if plain_clean:
+            raw_html = ocr_doc.export_to_html(image_mode=ImageRefMode.PLACEHOLDER)
+        else:
+            raw_html = _ocr_texts_to_html(ocr_doc)
+            if raw_html is None:
+                return None
         frag_soup = BeautifulSoup(raw_html, "html.parser")
         for tag in frag_soup(["script", "style", "img", "figure"]):
             tag.decompose()

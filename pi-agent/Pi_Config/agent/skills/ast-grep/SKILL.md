@@ -1,90 +1,78 @@
 ---
 name: ast-grep
-description: Default structural AST search and syntax-aware code refactoring across languages (e.g. ast-grep run -p PATTERN -l LANG --json=stream, ast-grep run -p PATTERN -r REWRITE -U).
+description: Default structural AST search, YAML rule scanning, code outlining, and syntax-aware refactoring across languages (e.g. ast-grep run -p PATTERN -l LANG, ast-grep scan -r rule.yml).
 ---
 
-# `ast-grep` Structural AST Capabilities Reference
+# `ast-grep` Structural AST Search, Scan & Refactoring
 
-Fast, syntax-aware tool for structural code search, AST linting, codebase outline inspection, and in-place code rewrites across TypeScript, JavaScript, Python, Rust, Go, C/C++, Java, and more. Matches syntax trees regardless of whitespace, formatting, or comments.
+Syntax-aware AST search (`run`), YAML rule scanning (`scan`), symbol outlining (`outline`), and batch refactoring across TypeScript, Python, Rust, Go, C/C++, Java, and more. Matches syntax trees regardless of formatting or comments.
 
 ---
 
-## 1. Execution Primitives, Fast-Paths & Circuit Breakers
+## 1. Execution Primitives, Better-Fit Redirects & Circuit Breakers
 
-| Primitive / Trap | Operational Hazard & Behavior | Required Affirmative Protocol |
+| Primitive / Redirect / Trap | Operational Hazard & Behavior | Required Affirmative Protocol |
 | :--- | :--- | :--- |
-| **Interactive Prompt Hang** | Invoking `-i` prompts for user input at every match, hanging subshells | Always execute batch rewrites headlessly using `-U` (or `--update-all`) |
-| **Silent Pattern Mismatch** | Subtle grammar differences (e.g. expressions vs. statements) return 0 matches | If pattern fails, inspect actual Tree-sitter AST nodes using `--debug-query=ast` or `--debug-query=cst` |
-| **Multi-Node Argument Trap** | Using `$ARGS` matches only 1 argument; function calls with 0 or 3 args fail | Use `$$$ARGS` (triple dollar sign) to capture zero or more comma-delimited arguments |
-| **Structured Output Format** | Default output includes ANSI colors and multi-line terminal formatting | Pass `--json=stream` (JSONL) when piping results to tools or agent reasoning steps |
-| **Scope Boundary Leaks** | Unbounded rewrites touch vendored files, build directories, or tests | Always scope with `-g` or pass explicit directories: `ast-grep run -p PATTERN -l LANG -U src/` |
+| **Better-Fit Redirects** | AST parsing fails on plain text, logs, comments, or config schemas | Route plain text/comments/non-code → `rg`; semantic search → `ck`; filenames → `fd`; security SAST/taint → `semgrep`; YAML/TOML/XML/INI/HCL → `yq`. |
+| **Dry-Run Diff Preview** | Blind `-U` rewrites can corrupt unintended call sites | Always run `-r REWRITE` or `scan -r rule.yml` without `-U` first to inspect the unified diff preview, then re-run with `-U` to apply headlessly. |
+| **PowerShell `$VAR` Quoting** | Double quotes in bash or PowerShell expand `$VAR` and `$$$ARGS` to empty strings | Always single-quote patterns and rewrites (`-p 'fn($A, $$$ARGS)'`); in PowerShell 5.1 prefer `scan -r rule.yml` when rules contain quotes. |
+| **`run` vs `scan` Split** | Inline/file YAML rules only work in `scan`; `-r` changes meaning per subcommand | Use `ast-grep scan --inline-rules` or `ast-grep scan -r rule.yml` (put `id:` and `language:` in YAML); reserve `-r REWRITE` and `-l LANG` for `run`. |
+| **Interactive Hang & Exit 1** | Interactive confirmation mode hangs non-TTY subshells; `run` exits 1 on 0 matches | Apply batch edits headlessly with `-U` (`--update-all`); treat `run` exit code 1 with empty stdout as zero matches. |
+| **Silent Mismatch & `stopBy`** | Grammar quirks return 0 matches; relational `stopBy` defaults to `neighbor` (depth 1) | Inspect parsed patterns via `--debug-query=pattern -l LANG` (or `ast`/`cst`); set `stopBy: end` inside `inside`/`has` YAML rules for arbitrary depth. |
+| **Variadic & Scope Safety** | Single `$VAR` matches 1 node only; unscoped rewrites hit tests or vendor dirs | Capture 0+ variadic items with `$$$ARGS`; bound targets via explicit dirs or `--globs '!tests/**'` (there is no short glob flag). |
 
 ---
 
-## 2. CLI Execution Flags & Metavariable Matrix
+## 2. Subcommands, Flags, Metavariables & JSONL Schema
 
-| Flag / Option | Shorthand | Purpose | Syntax Pattern |
-| :--- | :--- | :--- | :--- |
-| `--pattern PATTERN` | `-p` | Structural AST pattern to search for | `ast-grep run -p 'fetchData($$$ARGS)' -l ts` |
-| `--rewrite REWRITE` | `-r` | AST replacement template for code transformation | `ast-grep run -p 'a && a.b()' -r 'a?.b()' -l ts -U` |
-| `--update-all` | `-U` | Apply rewrites directly in-place across all files | `ast-grep run -p 'old($A)' -r 'new($A)' -l py -U src/` |
-| `--lang LANG` | `-l` | Target language identifier (`ts`, `py`, `rs`, `go`, `c`) | `ast-grep run -p 'func($$$)' -l rust` |
-| `--globs GLOB` | `-g` | Include or exclude files (`-g '!tests/**'`) | `ast-grep run -p 'run()' -l ts -g 'src/**'` |
-| `--kind KIND` | `-k` | Filter matches to specific AST node kinds | `ast-grep run -k call_expression -l ts` |
-| `--strictness` | | Mode: `smart` (default), `signature`, `template`, `relaxed`, `ast`, `cst` | `ast-grep run -p 'fn()' --strictness signature -l ts` |
-| `--debug-query` | | Prints Tree-sitter AST/CST pattern structure | `ast-grep run -p '$A.connect()' --debug-query=ast` |
-| `--json=stream` | | Emits structured JSONL for programmatic parsing | `ast-grep run -p 'fn()' -l ts --json=stream` |
-| `outline` | | Subcommand: inspect symbols, imports, and classes | `ast-grep outline src/index.ts` |
-
-| Syntax Token | AST Matching Capability | Behavioral Rule |
+| Subcommand / Flag | Syntax / Values | Behavioral Rule / Purpose |
 | :--- | :--- | :--- |
-| **`$VAR`** | Single named AST node | Matches exactly **one** AST node (identifier, expression, literal). |
-| **`$A == $A`** | Enforced equality constraint | Repeated identical meta-variables enforce AST subtree equality. |
-| **`$$$ARGS`** | Multi-node wildcard | Matches **zero or more** comma-delimited nodes (arguments, statements). |
-| **`$_`** | Non-capturing wildcard | Matches AST nodes without storing captures in memory (higher performance). |
+| `ast-grep run` | `ast-grep run -p 'PAT' -l LANG PATH` | One-off AST search; add `-r 'FIX'` for diff preview, `-U` to write in-place. |
+| `ast-grep scan` | `ast-grep scan -r rule.yml PATH` | Execute single YAML rule file (`id`, `language`, `rule`, optional `constraints`, `fix`); `-c sgconfig.yml` for multi-rule projects. |
+| `ast-grep scan --inline-rules` | `ast-grep scan --inline-rules 'YAML' PATH` | Run inline YAML rule without a file; separate multiple rules with `---`. |
+| `ast-grep outline` | `ast-grep outline PATH` | Inspect symbols, imports, exports, and members (`--items`, `--view`, `--type`, `--json=stream`). |
+| `--globs GLOB` | `--globs 'src/**' --globs '!tests/**'` | Include/exclude paths using `.gitignore` globs (works on `run`, `scan`, `outline`). |
+| `-k` / `--selector` | `-k call_expression` / `--selector KIND` | Match by Tree-sitter/ESQuery kind or extract a sub-node kind from `-p`. |
+| `--strictness` | `smart`, `cst`, `ast`, `relaxed`, `signature`, `template` | Controls AST/trivia matching strictness (`smart` is default). |
+| `--debug-query=FMT` | `pattern`, `ast`, `cst`, `sexp` | Prints Tree-sitter parse of `-p` to debug mismatches; requires `-l LANG`. |
+| `--json=stream` | `stream`, `pretty`, `compact` (must use `=`) | Emits JSONL (1 object/line) for `jq` pipelines; add `--max-results 25` on `scan` to bound output. |
+
+| Token / Output Key | Scope | Exact Behavior / Schema |
+| :--- | :--- | :--- |
+| `$VAR` / `$_` | Single named AST node | Captures one node (`$A == $A` enforces subtree equality); `$_` is non-capturing. |
+| `$$$ARGS` | Multi-node variadic | Matches zero or more comma-delimited arguments, parameters, or statements. |
+| `inside` / `has` / `precedes` / `follows` | YAML relational rules | Combine with `not`, `all`, `any`; always set `stopBy: end` (or a stop rule) for deep nesting. |
+| `run --json=stream` keys | Top-level JSONL object | `.file`, `.range.start.line` (0-indexed), `.range.start.column`, `.text`, `.lines`, `.language`, `.metaVariables.single.VAR.text`, `.metaVariables.multi.ARGS[].text`, `.replacement` (with `-r`). |
+| `scan --json=stream` extra keys | Added on `scan` | `.ruleId`, `.severity`, `.message`, `.note`, `.labels` (add `--include-metadata` for rule metadata). |
+
+See [references/yaml-rules.md](references/yaml-rules.md) for full `constraints`/`fix` YAML templates, `sgconfig.yml`, strictness/outline tables, and PowerShell 5.1 quoting recipes.
 
 ---
 
-## 3. Relational Rules & Strictness Matrix
-
-Used in `--inline-rules` YAML strings or rule configurations:
-
-| Relational Operator | Purpose | Behavioral Rule |
-| :--- | :--- | :--- |
-| **`inside`** | Enclosing parent constraint | Target pattern must reside inside specified ancestor AST node. |
-| **`has`** | Descendant child constraint | Target pattern must contain specified child node anywhere in its subtree. |
-| **`precedes` / `follows`** | Sibling order constraint | Target pattern must appear before or after specified sibling node. |
-| **`not`** | Inverted predicate | Target node must **not** match specified sub-rule. |
-| **`all` / `any`** | Logical AND / OR | All sub-rules must match (`all`) or at least one must match (`any`). |
-| **`stopBy`** | Traversal boundary | Limits traversal depth for `inside` or `has` searches (`stopBy: end_of_function`). |
-
-| Strictness Mode | Match Behavior | Typical Use Case |
-| :--- | :--- | :--- |
-| **`smart`** *(Default)* | Matches all pattern nodes, skipping unnamed trivia and formatting differences. | General structural search and refactoring across all languages |
-| **`signature`** | Matches AST nodes except comments, ignoring exact text contents. | Matching function/type signatures regardless of body details |
-| **`relaxed`** | Matches named AST nodes; ignores all comments, types, and punctuation. | Matching across optional type annotations or syntax sugar |
-| **`cst`** | Exact match of every node in Concrete Syntax Tree (including trivia/punctuation). | Exact formatting/syntax-sensitive matches |
-
----
-
-## 4. High-Leverage Composite Examples
+## 3. High-Leverage Composite Examples
 
 ```bash
-# Stage 1: In-place AST refactor with argument restructuring and verification
-ast-grep run -p 'oldFetch($URL, $CB, $OPTS)' -r 'newFetch($URL, { callback: $CB, options: $OPTS })' -l ts -U src/
-ast-grep run -p 'oldFetch($$$ARGS)' -l ts src/ | wc -l
+# 1. Dry-run diff preview, then headless in-place refactor and verification
+ast-grep run -p 'oldFetch($URL, $CB, $OPTS)' -r 'newFetch($URL, { callback: $CB, options: $OPTS })' -l ts --globs '!tests/**' src/
+ast-grep run -p 'oldFetch($URL, $CB, $OPTS)' -r 'newFetch($URL, { callback: $CB, options: $OPTS })' -l ts --globs '!tests/**' -U src/
+ast-grep run -p 'oldFetch($$$ARGS)' -l ts src/ --json=stream | wc -l
 
-# Stage 2: Relational search: find dangerous SQL queries inside unauthenticated handlers
-ast-grep run --inline-rules '
+# 2. Relational YAML scan (inline or -r rule.yml) piped to jq with verified --json=stream keys
+ast-grep scan --inline-rules '
+id: unauth-sql
+language: TypeScript
 rule:
   pattern: db.query($SQL)
   inside:
     pattern: function $HANDLER($REQ, $RES) { $$$ }
+    stopBy: end
     not:
       has:
         pattern: authMiddleware($$$)
-' -l ts --json=stream
+        stopBy: end
+' --max-results 25 --json=stream src/ | jq -c '{file, line: (.range.start.line + 1), ruleId, text, sql: .metaVariables.single.SQL.text}'
 
-# Stage 3: Structural outline inspection of symbols and members in a file
-ast-grep outline src/services/AuthService.ts
+# 3. Structural symbol outline (digest view or JSONL) + file-based rule scan
+ast-grep outline --items structure --view digest src/services/AuthService.ts | head -n 40
+ast-grep scan -r rules/no-insecure-fetch.yml --json=stream src/ | jq -c '{file, line: (.range.start.line + 1), replacement}'
 ```

@@ -9,7 +9,7 @@ Krea 2 is a **Single-Stream MMDiT (Diffusion Transformer) with Rectified Flow-Ma
 ## 1. Technical Architecture & Text Encoder Mechanics
 
 ### 4 Functional Layer Bands in Krea 2
-Ground-truth layer analysis reveals that the 12 tapped hidden layers form **4 functional bands of 3 layers each ($3 \times 4$)**:
+Ground-truth layer analysis reveals that the 12 tapped hidden layers form **4 functional bands of 3 layers each (3 × 4)**:
 
 | Band | Layers / Taps | Functional Role |
 |---|---|---|
@@ -18,7 +18,7 @@ Ground-truth layer analysis reveals that the 12 tapped hidden layers form **4 fu
 | **Band 3: Global Attention Hub** | `L20, L23, L26` (`w6–w8`) | Volumetric lighting, color transitions; `L20` is universal attention hub. |
 | **Band 4: Deep Content & FACS** | `L29, L32, L35` (`w9–w11`) | Carries semantic detail: FACS micro-expressions, irises, and skin pores. |
 
-> **Why Rebalancing Works:** Krea 2's learned `txtfusion.projector` is contrastive ("mid-minus-deep"), which naturally suppresses deep layers `L23–L32` to balance encoder norm growth ($48\times$). Rebalancing with RMS normalization re-inflates the deep Band 4 layers, restoring facial expression nuance and skin micro-pores without image degradation.
+> **Why Rebalancing Works:** Krea 2's learned `txtfusion.projector` is contrastive ("mid-minus-deep"), which naturally suppresses deep layers `L23–L32` to balance encoder norm growth (48×). Rebalancing with RMS normalization re-inflates the deep Band 4 layers, restoring facial expression nuance and skin micro-pores without image degradation.
 
 ---
 
@@ -139,7 +139,7 @@ Picture 1 is a character turnaround reference sheet. Render a single unified cin
    * When passing multi-panel turnaround sheets, explicitly state:  
      *"Render a single unified composition. Do not render a turnaround, model sheet, split panel, or multiple views."*
 4. **Canvas Limit with Image Prompts:**
-   * Keep generations $\le 2\text{MP}$ ($1024 \times 1024$, $832 \times 1216$) to prevent subject duplication.
+   * Keep generations ≤ 2 MP (1024 × 1024, 832 × 1216) to prevent subject duplication.
 
 ---
 

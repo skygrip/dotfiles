@@ -13,11 +13,11 @@ This playbook provides a complete technical guide to instruction-based image edi
 ### A. Appearance Path: In-Context DiT Patching & 3D RoPE Positioning
 `Krea2EditModelPatch` intercepts Krea 2's `SingleStreamDiT` forward pass, concatenating clean source latents into the sequence via 3D Rotary Position Embeddings (3D-RoPE):
 * **Frame Index Allocations:**
-  * **Text tokens:** Frame $(0, 0, 0)$.
-  * **Source Reference 1 (Scene / Primary):** Frame **1** $(1, y, x)$.
-  * **Source Reference 2 (Subject / Person):** Frame **2** $(2, y, x)$.
-  * **Target Latent:** Frame **0** $(0, y, x)$.
-* **`fit` Mode Geometry (v1.2+ Fractional Centering):** Resamples source images onto the exact $/16$ latent patch grid, eliminating coordinate skip and seam artifacts when source and target aspect ratios differ.
+  * **Text tokens:** Frame (0, 0, 0).
+  * **Source Reference 1 (Scene / Primary):** Frame **1** (1, y, x).
+  * **Source Reference 2 (Subject / Person):** Frame **2** (2, y, x).
+  * **Target Latent:** Frame **0** (0, y, x).
+* **`fit` Mode Geometry (v1.2+ Fractional Centering):** Resamples source images onto the exact /16 latent patch grid, eliminating coordinate skip and seam artifacts when source and target aspect ratios differ.
 * **Reference Attention Fidelity Dial (`ref_boost`):**
   * **`ref_boost: 4.0`** (recommended for subject reference) strongly locks facial identity and fine features.
   * **`ref_boost: 0.9`** loosens self-attention anchor to allow seamless object removal.
@@ -40,7 +40,7 @@ This playbook provides a complete technical guide to instruction-based image edi
 |---|---|---|---|---|---|
 | **1. Attribute / Garment / Recolor / Restyle** | K2 Turbo | 8–12 | **CFG 1.0** | `euler` (simple) | Fast path (~1 min at 2MP). Empty prompt negative (inert at CFG 1.0). |
 | **2. Salient Object / Subject Deletion** | **K2 RAW** | **20–25** | **CFG 3.0** | `euler` (simple) | **CRITICAL:** Turbo at CFG 1 re-renders subject! Must use RAW at CFG 3.0 with grounded empty negative (`""`). |
-| **3. Two-Input Composition (Person into Scene)** | K2 RAW or Turbo | 12–25 | CFG 1.0–3.0 | `euler` (simple) | Place both references simultaneously (Scene $\rightarrow$ main inputs, Person $\rightarrow$ `_b` inputs). |
+| **3. Two-Input Composition (Person into Scene)** | K2 RAW or Turbo | 12–25 | CFG 1.0–3.0 | `euler` (simple) | Place both references simultaneously (Scene → main inputs, Person → `_b` inputs). |
 | **4. Environment / Lighting Restage & Relight** | **K2 RAW** | **22–28** | **CFG 2.5** | `euler` (simple) | Replaces entire backdrop and restyles ambient light while preserving character posture and identity. |
 
 > ⚠️ **Sampler Warning:** Always use **`euler` (ODE)** with the `simple` scheduler at **denoise `1.0`**. Avoid SDE samplers like `er_sde`, which degrade reference coherence in edit pipelines.
@@ -65,7 +65,7 @@ This playbook provides a complete technical guide to instruction-based image edi
 ### 2. Instruction-Based Natural Language Syntax
 Both node packs are trained on direct, active transformation orders rather than static text-to-image descriptions. Always specify **what to change, what to preserve, and the optical result**:
 
-$$\text{Edit Prompt} = [\text{Target Action Verb}] + [\text{Specific Subject/Region Anchor}] + [\text{New Tactile/Physical Property}] + [\text{Lighting \& Optics Consistency}]$$
+**Edit Prompt** = [Target Action Verb] + [Specific Subject/Region Anchor] + [New Tactile/Physical Property] + [Lighting & Optics Consistency]
 
 * ❌ **WRONG (Generative Prompt):** `"a photo of a man in a red jacket standing in a modern kitchen"`
 * ✅ **RIGHT (Instruction Prompt):** `"Change the man's charcoal wool overcoat into a dark crimson corduroy jacket with visible ribbing and horn buttons. Preserve his facial expression, hair, and the 2700K tungsten workshop lighting."`
@@ -83,7 +83,7 @@ $$\text{Edit Prompt} = [\text{Target Action Verb}] + [\text{Specific Subject/Reg
 ---
 
 ### 4. Resolution & Spatial Rules
-* **Generate at $\le 2\text{MP}$:** Recommended resolutions: $1024 \times 1024$ (1:1), $832 \times 1216$ (4:5 vertical), $1216 \times 832$ (16:9 widescreen). Keep multi-person compositions $\le 1.5\text{MP}$.
+* **Generate at ≤ 2 MP:** Recommended resolutions: 1024 × 1024 (1:1), 832 × 1216 (4:5 vertical), 1216 × 832 (16:9 widescreen). Keep multi-person compositions ≤ 1.5 MP.
 * **Spatial Disambiguation:** Use clear positional anchors (`"the coffee cup in his right hand"`, `"the background wall behind the left shoulder"`).
 
 ---
@@ -107,7 +107,7 @@ Swap the casual cotton jacket on the 35-year-old man in reference image1 for a s
 | :--- | :--- | :--- |
 | **Target Engine** | **Krea 2 Turbo** + `krea2_identity_edit_v1_2` LoRA (@1.0) | High-speed distilled transformer path optimized for single-pass garment replacement with identity preservation. |
 | **Sampler / Steps / CFG** | `euler` (simple) / **10–12 steps** / **CFG 1.0** | Prevents over-sharpening artifacts while maintaining fast inference latency (~1 min). |
-| **Node Dials** | `fit_mode: fit`<br>`grounding_px: 1024`<br>`ref_boost: 4.0` | `fit_mode: fit` aligns latents to the $/16$ grid; `1024px` grounding maximizes facial detail; `ref_boost: 4.0` strongly anchors facial identity. |
+| **Node Dials** | `fit_mode: fit`<br>`grounding_px: 1024`<br>`ref_boost: 4.0` | `fit_mode: fit` aligns latents to the /16 grid; `1024px` grounding maximizes facial detail; `ref_boost: 4.0` strongly anchors facial identity. |
 | **Resolution / Aspect Ratio** | Match Source Aspect Ratio (e.g., `4:5` / `832 × 1216` or `1:1` / `1024 × 1024`) | Native 1-megapixel bucket dimensions eliminate coordinate drift and seam artifacts. |
 | **Slot Binding** | Frame 1: `image1` (Source Portrait) | 3D-RoPE in-context patch binding with Qwen3-VL semantic encoding. |
 
@@ -136,7 +136,7 @@ Completely remove the modern red automobile parked in the foreground of the anti
 | :--- | :--- | :--- |
 | **Target Engine** | **Krea 2 RAW** + `krea2_identity_edit_v1_2` LoRA (@1.0) | True flow-matching base allows genuine classifier-free guidance (CFG) necessary to cleanly erase salient structures without ghosting or re-rendering artifacts. |
 | **Sampler / Steps / CFG** | `euler` (simple scheduler) / **22–25 steps** / **CFG 3.0** | Sufficient step density to resolve intricate mortar joints and weathered stone grain. CFG 3.0 provides robust semantic guidance to overwrite foreground latents. |
-| **Node Dials (`comfyui-krea2edit`)** | `fit_mode: fit`<br>`grounding_px: 1024`<br>`ref_boost: 0.9` | • `fit`: Aligns to the $/16$ latent patch grid without coordinate seam distortion.<br>• `grounding_px: 1024`: High-resolution visual grounding retains fine architectural masonry context.<br>• `ref_boost: 0.9`: Loosens the self-attention memory anchor just enough to allow full object erasure. |
+| **Node Dials (`comfyui-krea2edit`)** | `fit_mode: fit`<br>`grounding_px: 1024`<br>`ref_boost: 0.9` | • `fit`: Aligns to the /16 latent patch grid without coordinate seam distortion.<br>• `grounding_px: 1024`: High-resolution visual grounding retains fine architectural masonry context.<br>• `ref_boost: 0.9`: Loosens the self-attention memory anchor just enough to allow full object erasure. |
 | **Conditioning Architecture** | Dual In-Context 3D-RoPE + Qwen3-VL | Ingests `reference image1` as Frame 1 latent anchor while Qwen3-VL encodes the spatial instruction to guide regional latent inpainting. |
 | **Aspect Ratio & Resolution** | Source Native (`3:2` / `1248×832` or `4:3` / `1216×896`) | Match source image bucketed 1MP resolution directly to preserve native perspective geometry. |
 
@@ -164,7 +164,7 @@ Place the 26-year-old cybernetic specialist from reference image2 onto the eleva
 | Parameter | Setting | Rationale |
 | :--- | :--- | :--- |
 | **Target Engine** | **Krea 2 RAW + `krea2_identity_edit_v1_2` LoRA (@1.0)** | Dual In-Context 3D-RoPE conditioning with classifier-free guidance for seamless cross-image illumination synthesis. |
-| **Slot Wiring** | `image1` (Scene) $\rightarrow$ `image` / `source_latent`<br>`image2` (Subject) $\rightarrow$ `image_b` / `source_latent_b` | Binds the neon night market to Frame 1 and the cybernetic specialist to Frame 2 in 3D-RoPE latent space. |
+| **Slot Wiring** | `image1` (Scene) → `image` / `source_latent`<br>`image2` (Subject) → `image_b` / `source_latent_b` | Binds the neon night market to Frame 1 and the cybernetic specialist to Frame 2 in 3D-RoPE latent space. |
 | **Aspect Ratio & Res** | **`16:9` (`1216 × 832` or `1344 × 768`)** | Matches native 1-megapixel DiT bucket dimensions of the background scene without coordinate distortion. |
 | **Sampler / Steps / CFG** | **`euler` (simple) / 22 steps / CFG 2.5** | ODE trajectory with denoise `1.0`; CFG 2.5 provides optimal guidance to integrate wet surface specular highlights without latent burning. |
 | **Node Dials** | `fit_mode: fit`<br>`grounding_px: 1024`<br>`ref_boost: 4.0` (Subject / `image2`)<br>`ref_boost_a: 1.0` (Scene / `image1`) | 1024px grounding and 4.0 attention boost ensure strict facial identity and tactical jacket texture preservation. |
@@ -174,7 +174,7 @@ Place the 26-year-old cybernetic specialist from reference image2 onto the eleva
 1. **Pose & Tactile Interaction Shift:** Instruct the specialist to lean both forearms against the wet metal walkway railing, resting her chin slightly as water droplets bead along the sleeves of her tactical jacket.
 2. **Atmospheric & Rain Shift:** Increase dense downpour streaks illuminated by passing overhead holographic market signs, adding raking specular streaks across the wet walkway grating.
 3. **Cybernetic & Hardware Accent Shift:** Relight her ocular cybernetic implant with an active 8000K electric blue diagnostic pulse, casting subtle contact rim light along her right cheekbone and temple.
-4. **Optics & Focal Plane Shift:** Tighten the aperture to $f/1.4$ for creamy circular bokeh across background vendor canopies while keeping the subject's 26-year-old facial bone structure in tack-sharp focus.
+4. **Optics & Focal Plane Shift:** Tighten the aperture to f/1.4 for creamy circular bokeh across background vendor canopies while keeping the subject's 26-year-old facial bone structure in tack-sharp focus.
 
 ---
 

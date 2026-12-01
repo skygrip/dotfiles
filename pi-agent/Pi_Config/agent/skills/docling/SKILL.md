@@ -1,77 +1,89 @@
 ---
 name: docling
-description: Docling is a document converter to extract clean Markdown or JSON from PDF, DOCX, PPTX, XLSX, HTML, EML, MSG, and images (e.g. docling FILE --output DIR --no-ocr --image-export-mode placeholder).
+description: Convert PDF, DOCX, PPTX, HTML, EML, MSG, and images to clean Markdown, JSON, or RAG chunks (e.g. docling FILE --output DIR --no-ocr --image-export-mode placeholder).
 ---
 
 # Docling Document Parsing & Format Routing Reference
 
-Document extraction and layout analysis CLI for converting digital and scanned documents (PDF, DOCX, PPTX, HTML, AsciiDoc, images) into clean Markdown, Docling JSON, or context-aware RAG chunks. Enforces a **pre-flight format bypass** (diverting tabular spreadsheets and unsupported formats to specialized skills/tools) followed by a **standard-Docling-first funnel**, escalating to the local VLM wrapper script only when standard digital or OCR pipelines fail on complex layouts.
+Document extraction and layout analysis CLI for converting digital and scanned documents (PDF, DOCX, PPTX, HTML, AsciiDoc, images) into clean Markdown, Docling JSON, or context-aware RAG chunks. Enforces **Better-Fit Redirects** (diverting tabular spreadsheets and unsupported/LibreOffice-dependent formats to specialized tools) followed by a **standard-Docling-first funnel**, escalating to the local VLM wrapper only when standard digital or OCR pipelines fail.
 
 ---
 
-## 1. Execution Primitives, Pre-Flight Bypasses & Circuit Breakers
+## 1. Better-Fit Redirects, Escalation Funnel & Circuit Breakers
 
-| Tier / Rule | Trigger Condition & Operational Behavior | Required Affirmative Protocol |
+### Better-Fit Redirects (Run Before Stock `docling`)
+- **Tabular Spreadsheets (`.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, `.csv`, `.tsv`):** Route `.xlsx`/`.csv`/`.tsv` to `duckdb` (`read_xlsx()` / `read_csv()`) or `mlr`; use `uv` (`python-calamine`) for legacy `.xls`/`.xlsb`/`.ods`. Reserve `docling` for visual-form or narrative spreadsheets.
+- **Markup, XML & Legacy Office:** Route `.rtf`, `.rst`, `.org`, `.ipynb` to `pandoc FILE -t gfm --wrap=none --extract-media=DIR -o DIR/out.md` and structured `.xml` to `yq -p=xml -o=json FILE`. Legacy `.doc`/`.ppt` (and Docling's `.rtf`) fail locally because `soffice` is absent; convert to `.docx`/`.pptx` first.
+- **Outlook `.msg` / `.eml` Emails:** Stock `docling` drops inline `cid:` images, HTML tables, and attachments. Run `uv run ~/.pi/agent/skills/docling/scripts/docling_email.py FILE --output DIR --extract-attachments` (add `--ocr-images` for screenshots, `--image-export-mode referenced|placeholder`, or `--eml-only` / `--save-eml`).
+
+### 3-Tier Funnel & Circuit Breakers
+
+| Tier / Rule | Trigger Condition & Hazard | Required Affirmative Protocol |
 | :--- | :--- | :--- |
-| **Spreadsheets & Tabular** | Tabular `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, `.csv`, `.tsv` where Markdown tables waste tokens and lose types or sheets | Route `.xlsx`/`.csv`/`.tsv` to `duckdb` (`read_xlsx()` / `read_csv()`) or `mlr`; use `uv` (`python-calamine`) for legacy `.xls`/`.xlsb`/`.ods`. Only use `docling` on spreadsheets that are visual forms or narrative layouts. |
-| **Unsupported Formats** | Rich markup or legacy binary Office unsupported or requiring LibreOffice (`.rtf`, `.rst`, `.org`, `.ipynb`, `.doc`, `.ppt`) or structured `.xml` | Route markup (`.rtf`, `.rst`, `.org`, `.ipynb`) to `pandoc FILE -t gfm --wrap=none --extract-media=DIR -o DIR/out.md` and structured `.xml` to `yq -p=xml -o=json FILE`. Legacy binary `.doc`/`.ppt` fail locally because `soffice` is not installed; convert to `.docx`/`.pptx` first or use a dedicated extractor. |
-| **Emails with Images / Attachments** | Outlook `.msg` or `.eml` emails (stock `docling` drops inline `cid:` images, HTML tables, and attachment payloads) | Use `uv run ~/.pi/agent/skills/docling/scripts/docling_email.py FILE --output DIR --extract-attachments` (handles `.msg` and `.eml`, preserves inline images via `--image-export-mode referenced` or `placeholder`, extracts attachments; add `--ocr-images` to OCR inline/attached screenshots or `--eml-only` / `--save-eml` to emit raw `.eml`). |
-| **Tier 1: Standard (Default)** | Born-digital PDF, DOCX, PPTX, HTML, plain text EML, EPUB, ODT, LaTeX, or visual-form XLSX with selectable text | `docling FILE --output DIR --no-ocr --image-export-mode placeholder` (layout + TableFormer, skips OCR) |
-| **Tier 2: OCR & Tables** | Ordinary scanned PDFs, raster images, or PDFs with broken font glyph mappings | `docling FILE --output DIR --ocr --table-mode accurate --image-export-mode placeholder` (or add `--replace-broken-pdf-text`) |
-| **Tier 3: Highest Quality OCR** | Visually complex images, handwritten forms, borderless tables, or scans where Tiers 1–2 drop text or scramble columns | `uv run ~/.pi/agent/skills/docling/scripts/docling_vlm.py FILE --output DIR` |
-| **Base64 Context Flooding** | Default embedded image mode inlines base64 URIs, consuming 50k–200k tokens | Always pass `--image-export-mode placeholder` (or `referenced` for saved PNG crops) |
-| **Absolute Output Link Trap** | Passing an absolute `--output` path with `--image-export-mode referenced` emits non-portable `file:///` image links in stock `docling` | Pass a relative `--output` path (e.g. `--output ./extracted`) so Markdown links stay relative (`<stem>_artifacts/...`). |
-| **Declarative OCR Blindspot** | DOCX, PPTX, HTML, EPUB, and ODT run on `SimplePipeline` and ignore `--ocr` on embedded screenshots | Export with `--image-export-mode referenced`, then run `docling --ocr` or `uv run ~/.pi/agent/skills/docling/scripts/docling_vlm.py` on any saved PNG containing text (for emails, use `uv run ~/.pi/agent/skills/docling/scripts/docling_email.py FILE --output DIR --ocr-images`). |
-| **Batch Stem Collisions** | Converting a nested directory writes outputs flat into `--output DIR/<stem>.md`, overwriting duplicate filenames from different subfolders | Convert colliding subdirectories to separate `--output` directories. |
-| **Long Document Timeout** | Corrupt or 500-page files hang subshell processes | Add `--document-timeout 120 --release-native-parser-memory 128` |
-| **Corrupt PDF Circuit Breaker** | Complex multi-column PDFs trigger parser crashes | If conversion fails, reduce batch size: `docling FILE --page-batch-size 1 --output DIR` |
-
+| **Tier 1: Standard (Default)** | Born-digital PDF, DOCX, PPTX, HTML, plain EML, EPUB, ODT, LaTeX, or visual-form XLSX | `docling FILE --output DIR --no-ocr --image-export-mode placeholder` (layout + TableFormer, skips OCR). |
+| **Tier 2: OCR & Tables** | Ordinary scanned PDFs, raster images, or PDFs with garbled font glyph layers | `docling FILE --output DIR --ocr --table-mode accurate --image-export-mode placeholder` (add `--replace-broken-pdf-text` for broken fonts). |
+| **Tier 3: Local VLM** | Handwritten forms, borderless tables, or complex scans where Tiers 1–2 drop text | Check `http://localhost:8080/v1/models` first, then run `uv run ~/.pi/agent/skills/docling/scripts/docling_vlm.py FILE --output DIR`. If offline or failing, immediately fall back to Tier 2. |
+| **Base64 Context Flood** | Default embedded image mode inlines base64 URIs (50k–200k tokens) | Always pass `--image-export-mode placeholder` (or `referenced` for saved PNG crops). |
+| **Absolute Output Link Trap** | Absolute `--output` paths emit non-portable file URIs with `referenced` images | Pass a relative `--output` path (e.g. `--output ./extracted`) so Markdown links stay relative. |
+| **Declarative OCR Blindspot** | DOCX, PPTX, HTML, EPUB, and ODT use `SimplePipeline` and skip `--ocr` on embedded images | Export with `--image-export-mode referenced`, then run `docling --ocr` or `docling_vlm.py` on saved PNGs (for emails, use `docling_email.py --ocr-images`). |
+| **Batch Stem Collisions** | Nested directory input writes flat `DIR/<stem>.md`, overwriting duplicate basenames | Convert colliding subdirectories into separate `--output` directories. |
+| **Timeout & Corrupt PDFs** | Corrupt or 500-page PDFs hang or crash multi-page parser batches | Add `--document-timeout 120 --release-native-parser-memory 128`; on parser crash, retry with `--page-batch-size 1`. |
 
 ---
 
-## 2. Extraction Engines, Output Formats & VLM Escalation Matrix
+## 2. Extraction Engines, Output Formats & Wrapper Matrix
 
-| Configuration | Flag / Parameter | Options / Syntax | Purpose / Behavioral Rule |
+| Configuration | Flag / Script | Options / Syntax | Purpose / Behavioral Rule |
 | :--- | :--- | :--- | :--- |
-| **Output Format** | `--to` | `md`, `json`, `chunks`, `html`, `text`, `doctags` | Target export (`--to html_split_page --show-layout` for side-by-side visual QA).|
-| **Pipeline Mode** | `--pipeline` | `standard`, `native`, `vlm`, `asr` | `standard` (default layout + TableFormer); `native` (fast C++ PDF text stream only). |
-| **OCR Control** | `--ocr`, `--no-ocr` | Boolean toggle (Default: `--ocr`) | Pass `--no-ocr` on digital docs to avoid OCR weight downloads; use `--ocr` for scans. |
-| **OCR Engine** | `--ocr-engine` | `auto`, `rapidocr`, `easyocr`, `tesseract` | Selects local OCR backend and language: `--ocr-lang en,de,fr`. |
-| **Broken PDF Fonts** | `--replace-broken-pdf-text` | Boolean flag | Replaces garbled unmapped PDF font layers with OCR automatically in `standard` pipeline. |
-| **Table Fidelity** | `--table-mode` | `fast`, `accurate` | `accurate` (default) invokes deep TableFormer for merged cells and complex tables. |
-| **Image Handling** | `--image-export-mode` | `placeholder`, `referenced` | `placeholder` emits markdown comments; `referenced` writes external PNG files. |
-| **Accelerator Device** | `--device` | `auto`, `cuda`, `cpu`, `mps`, `xpu` | Selects compute backend (`auto` resolves to `cuda:0` when CUDA PyTorch is installed). |
-| **Timeout & Memory** | `--document-timeout` | Seconds (e.g. `120`) | Per-document timeout; pair with `--page-batch-size 4 --release-native-parser-memory 128`. |
-| **Rich Email Wrapper** | `~/.pi/agent/skills/docling/scripts/docling_email.py` | `--extract-attachments`, `--ocr-images`, `--ocr-min-size 120x60` | Converts `.msg`/`.eml` with inline `cid:` images as Docling `PictureItem`s, HTML tables, optional local RapidOCR on screenshots, and extracted attachments (strips remote tracking pixels by default). |
-| **Highest Quality OCR** | `~/.pi/agent/skills/docling/scripts/docling_vlm.py` | `--vlm-model lightonocr3_4b` | Routes complex/scanned docs to local `http://localhost:8080` (`lightonocr3_4b`, `lightonocr3_08b`, `gemma4-12b`) for complex OCR tasks. |
+| **Output Format** | `--to` | `md`, `json`, `chunks`, `html`, `text`, `doctags` | Target export (`--to html_split_page --show-layout` for visual QA; `--output-file PATH` pins one file). |
+| **RAG Chunks** | `--to chunks` | `--chunks-type hybrid`, `--chunks-max-tokens N` | Writes `DIR/STEM.chunks.jsonl` (`hybrid` default or `hierarchical`); keys: `chunk_index`, `text`, `raw_text`, `num_tokens`, `headings`, `page_numbers`, `doc_items`, `metadata`. |
+| **Pipeline Mode** | `--pipeline` | `standard`, `native`, `vlm`, `asr` | `standard` (layout + TableFormer); `native` (fast C++ PDF text stream only). |
+| **OCR Control** | `--ocr`, `--no-ocr` | Boolean (default: `--ocr`) | Pass `--no-ocr` on digital docs to skip OCR weights; use `--ocr` for scans. |
+| **OCR Engine** | `--ocr-engine` | `auto`, `rapidocr`, `easyocr`, `tesseract` | Local OCR backend; pass `--ocr-lang iso:en,de` (`iso:` prefix) or engine-native tag. |
+| **Broken PDF Fonts** | `--replace-broken-pdf-text` | Boolean flag | Replaces unmapped/garbled PDF font layers via OCR in `standard` pipeline. |
+| **Table Fidelity** | `--table-mode` | `fast`, `accurate` | `accurate` (default) runs deep TableFormer for merged cells and complex tables. |
+| **Image Handling** | `--image-export-mode` | `placeholder`, `referenced` | `placeholder` emits image comments; `referenced` saves external PNG crops. |
+| **Accelerator** | `--device` | `auto`, `cuda`, `cpu`, `mps`, `xpu` | Compute backend (`auto` picks `cuda:0` when CUDA PyTorch is installed). |
+| **Timeout / Memory** | `--document-timeout` | Seconds (e.g. `120`) | Per-doc timeout; pair with `--page-batch-size 4 --release-native-parser-memory 128`. |
+| **Email Wrapper** | `~/.pi/agent/skills/docling/scripts/docling_email.py` | `--extract-attachments`, `--ocr-images`, `--ocr-min-size 120x60` | Converts `.msg`/`.eml` with inline `cid:` PNGs, HTML tables, RapidOCR on screenshots, and attachments (strips tracking pixels). |
+| **VLM Wrapper** | `~/.pi/agent/skills/docling/scripts/docling_vlm.py` | `--vlm-url`, `--vlm-model`, `--vlm-api-model`, `--vlm-concurrency` | Calls `http://localhost:8080/v1/chat/completions` (`DOCLING_VLM_URL`); default `lightonocr3_4b` (also `lightonocr3_08b`, `gemma4-12b`), `--vlm-timeout 180`. |
 
 ---
 
-## 3. Examples
+## 3. Composite Examples
 
 ```bash
-# Example 1: Default digital conversion (Fast layout + TableFormer without OCR weight downloads)
+# 1. Digital conversion (fast layout + TableFormer; swap placeholder for referenced to save PNG crops)
 docling manual.pdf --output ./extracted --no-ocr --image-export-mode placeholder
 head -n 25 ./extracted/manual.md
 
-# Example 2: Default digital conversion (Fast layout + TableFormer without OCR weight downloads) and extracted images
-docling manual.pdf --output ./extracted --no-ocr --image-export-mode referenced
-head -n 25 ./extracted/manual.md
+# 2. RAG chunks export (.chunks.jsonl) + bounded jq inspection (pairs with pii-detection or RAG indexing)
+docling manual.pdf --output ./extracted --no-ocr --to chunks --chunks-type hybrid --chunks-max-tokens 512
+jq -c '{chunk_index, page_numbers, headings, num_tokens, text: .text[:120]}' ./extracted/manual.chunks.jsonl | head -n 10
 
-# Example 3: Standard scanned document or complex table extraction (Local OCR + accurate TableFormer)
+# 3. Scanned document or complex table extraction (local RapidOCR + accurate TableFormer)
 docling scanned_report.pdf --output ./extracted --ocr --ocr-engine rapidocr --table-mode accurate --image-export-mode referenced
 head -n 25 ./extracted/scanned_report.md
 
-# Example 4: Last-resort local VLM escalation (Only when Stages 1-2 fail on complex forms, certificates, or borderless layouts)
-uv run ~/.pi/agent/skills/docling/scripts/docling_vlm.py certificate.pdf --output ./extracted
+# 4. Tier 3 VLM escalation with POSIX endpoint check (falls back to Tier 2 if localhost:8080 is down)
+curl -sf --max-time 2 http://localhost:8080/v1/models >/dev/null \
+  && uv run ~/.pi/agent/skills/docling/scripts/docling_vlm.py certificate.pdf --output ./extracted \
+  || docling certificate.pdf --output ./extracted --ocr --table-mode accurate --image-export-mode placeholder
 head -n 25 ./extracted/certificate.md
 
-# Example 5: Large batch directory processing with memory & timeout safeguards
+# 5. Batch directory processing with format filter, timeout, and memory safeguards
 docling ./contracts --output ./extracted --from pdf --document-timeout 90 --page-batch-size 2 --no-ocr --num-threads 8
 
-# Example 6: Convert Outlook .msg or .eml with inline images (referenced PNGs), optional screenshot OCR, HTML tables, and extracted attachments
+# 6. Outlook .msg or .eml with inline PNGs, screenshot OCR, HTML tables, and extracted attachments
 uv run ~/.pi/agent/skills/docling/scripts/docling_email.py notice.msg --output ./extracted --extract-attachments --ocr-images
 head -n 25 ./extracted/notice.md
+```
+
+```powershell
+# PowerShell 5.1 equivalent for Example 4 (Tier 3 VLM endpoint probe + Tier 2 fallback)
+curl.exe -sf --max-time 2 http://localhost:8080/v1/models | Out-Null
+if ($LASTEXITCODE -eq 0) { uv run "$HOME\.pi\agent\skills\docling\scripts\docling_vlm.py" certificate.pdf --output ./extracted } `
+else { docling certificate.pdf --output ./extracted --ocr --table-mode accurate --image-export-mode placeholder }
 ```
 
 ---

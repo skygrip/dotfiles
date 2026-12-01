@@ -572,6 +572,40 @@ class TestDoclingEmailBackendAndCLI(unittest.TestCase):
         self.assertEqual((att_dir / "report.pdf").read_bytes(), b"%PDF-1.4 A")
         self.assertEqual((att_dir / "report_2.pdf").read_bytes(), b"%PDF-1.4 B")
 
+    def test_ocr_texts_to_html_handles_bottomleft_jitter_retina_and_unpositioned(self) -> None:
+        from types import SimpleNamespace
+
+        def _item(text: str, *, l: float | None = None, t: float | None = None, b: float | None = None, origin: Any = None) -> Any:
+            if l is None:
+                return SimpleNamespace(text=text, prov=[])
+            bbox = SimpleNamespace(l=l, t=t, b=b, coord_origin=origin)
+            return SimpleNamespace(text=text, prov=[SimpleNamespace(bbox=bbox)])
+
+        # Enum-style BOTTOMLEFT (higher t is higher on page) + same-row jitter where
+        # right column sits 10px higher than left column on a 30px Retina-height line.
+        bl_enum = SimpleNamespace(value="BOTTOMLEFT")
+        ocr_doc = SimpleNamespace(
+            texts=[
+                _item("Footer note"),
+                _item("Second row", l=20, t=100, b=70, origin="BOTTOMLEFT"),
+                _item("Right <val>", l=400, t=510, b=480, origin=bl_enum),
+                _item("Left col", l=20, t=500, b=470, origin=bl_enum),
+                _item("Another unpositioned"),
+                _item("   "),
+            ]
+        )
+
+        out = docling_email._ocr_texts_to_html(ocr_doc)
+        self.assertEqual(
+            out,
+            "<html><body>"
+            "<p>Left col | Right &lt;val&gt;</p>"
+            "<p>Second row</p>"
+            "<p>Footer note</p>"
+            "<p>Another unpositioned</p>"
+            "</body></html>",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

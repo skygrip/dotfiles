@@ -86,6 +86,8 @@ This appendix provides a structured guide to analyzing **Okta System Logs** expo
 
 Query Okta System Log JSON / JSONL exports directly with zero database setup using DuckDB CLI.
 
+> **DuckDB `STRUCT`/`LIST` vs. `JSON` Typing:** When `read_json()` (default auto-detect) or Parquet infers typed `STRUCT`/`LIST` columns, use dot notation with **1-based** list indexing (e.g., `client.ipAddress`, `target[1].displayName`) and `len(target)`. On `JSON` columns (`read_json_objects()` or explicit `JSON` casts), use `->`/`->>` with **0-based** indexing (`client->>'ipAddress'`, `target->0->>'displayName'`) and `json_array_length(target)`—DuckDB v1.x auto-coerces `STRUCT`/`LIST` to `JSON` for `->`/`->>`, though dot notation avoids serialization overhead on large Parquet exports.
+
 ### A. Password Spraying & Brute-Force Triage
 Identifies single IP addresses attempting logins across multiple distinct user accounts:
 ```bash

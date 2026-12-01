@@ -79,19 +79,19 @@ This appendix provides a structured guide to the **Google SecOps (formerly Chron
 | Source Telemetry | Raw Field | Mapped UDM Field Path | Example UDM Value |
 | :--- | :--- | :--- | :--- |
 | **Windows EVTX 4624/4625** | `TargetUserName` | `target.user.userid` | `"jsmith"` |
-| | `IpAddress` | `principal.ip[0]` | `"192.168.1.50"` |
+| | `IpAddress` | `principal.ip[0]` | `"198.51.100.50"` |
 | | `Status` / `SubStatus` | `security_result[0].action` | `"BLOCK"` (or `"ALLOW"`) |
 | **Windows EVTX 4688 / Sysmon** | `NewProcessName` | `target.process.file.full_path` | `"C:\Windows\System32\cmd.exe"` |
 | | `CommandLine` | `target.process.command_line` | `"cmd.exe /c whoami /all"` |
 | | `ParentProcessName` | `principal.process.file.full_path` | `"C:\Windows\explorer.exe"` |
-| **Microsoft 365 UAL** | `UserId` | `principal.user.userid` | `"alice@corpnet.io"` |
+| **Microsoft 365 UAL** | `UserId` | `principal.user.userid` | `"alice@example.com"` |
 | | `ClientIP` | `principal.ip[0]` | `"203.0.113.15"` |
 | | `Operation` | `metadata.product_event_type` | `"FileDownloaded"` |
 | | `ObjectId` | `target.resource.name` | `"Financial_Report_Q3.xlsx"` |
-| **AWS CloudTrail** | `userIdentity.arn` | `principal.user.user_display_name` | `"arn:aws:iam::123:user/Admin"` |
+| **AWS CloudTrail** | `userIdentity.arn` | `principal.user.user_display_name` | `"arn:aws:iam::123456789012:user/Admin"` |
 | | `eventName` | `metadata.product_event_type` | `"AssumeRole"` |
 | | `sourceIPAddress` | `principal.ip[0]` | `"198.51.100.22"` |
-| **Okta System Logs** | `actor.alternateId` | `principal.user.userid` | `"alice@corpnet.io"` |
+| **Okta System Logs** | `actor.alternateId` | `principal.user.userid` | `"alice@example.com"` |
 | | `client.ipAddress` | `principal.ip[0]` | `"198.51.100.22"` |
 | | `eventType` | `metadata.product_event_type` | `"user.session.start"` |
 | | `outcome.result` | `security_result[0].action` | `"ALLOW"` (or `"BLOCK"`) |
@@ -102,6 +102,8 @@ This appendix provides a structured guide to the **Google SecOps (formerly Chron
 ## 4. Zero-Ingestion DuckDB SQL Recipes for UDM Datasets
 
 Because UDM files are exported as structured JSON Lines (`.jsonl`), nested JSON, or Parquet, agents can query them directly using DuckDB CLI with zero database setup.
+
+> **DuckDB `STRUCT`/`LIST` vs. `JSON` Typing:** When `read_json()` (default auto-detect) or Parquet infers typed `STRUCT`/`LIST` columns, use dot notation with **1-based** list indexing (e.g., `principal.ip[1]`, `security_result[1].action`) and `len(security_result)`. On `JSON` columns (`read_json_objects()` or explicit `JSON` casts), use `->`/`->>` with **0-based** indexing (`principal->'ip'->>0`, `security_result->0->>'action'`) and `json_array_length(security_result)`—DuckDB v1.x auto-coerces `STRUCT`/`LIST` to `JSON` for `->`/`->>`, though dot notation avoids serialization overhead on large Parquet exports.
 
 ### A. Authentication Triage: Failed Logins & Brute-Force Hunting
 ```bash
@@ -221,7 +223,7 @@ When migrating or testing Google SecOps YARA-L detection logic offline:
 | **Regex Match** | `$e.target.process.command_line = /powershell/ nocase` | `regexp_matches(target->'process'->>'command_line', '(?i)powershell')` |
 | **State Comparison** | `$e1.principal.ip != $e2.principal.ip` | `LAG(principal->'ip'->>0) OVER w != principal->'ip'->>0` |
 
-### Example: Multi-Event Brute Force Detection (YARA-L 2.0 $\leftrightarrow$ DuckDB)
+### Example: Multi-Event Brute Force Detection (YARA-L 2.0 ↔ DuckDB)
 
 ```sql
 -- YARA-L 2.0:

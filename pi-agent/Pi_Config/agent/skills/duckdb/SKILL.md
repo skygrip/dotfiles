@@ -1,96 +1,85 @@
 ---
 name: duckdb
-description: Default in-process SQL engine for analytics, aggregations, and joins across Parquet, CSV, JSONL, and SQLite files (e.g. duckdb -json -bail -c SELECT * FROM FILE.parquet LIMIT 10).
+description: Default in-process SQL engine for analytics, aggregations, and joins across Parquet, CSV, JSONL, XLSX, and SQLite files (e.g. duckdb -json -bail -c SELECT * FROM FILE.parquet LIMIT 10).
 ---
 
 # DuckDB CLI & SQL Capabilities Reference
 
-In-process, vectorized SQL OLAP engine optimized for high-performance analytical queries directly on local or remote data files (Parquet, CSV, JSONL, Arrow, SQLite, Iceberg, Delta Lake) with zero ingestion or database setup required.
+In-process vectorized SQL OLAP engine for querying Parquet, CSV, JSONL, XLSX, SQLite, Iceberg, Delta Lake, and remote files directly with zero ingestion setup.
 
----
+## 1. Execution Primitives, Better-Fit Redirects & Circuit Breakers
 
-## 1. Execution Primitives & Circuit Breakers
+Always run headlessly with `-c` (or `-f FILE.sql` on Windows PowerShell when SQL has nested quotes or dollar signs), `-bail` (abort on first SQL error), and `-json`, `-jsonlines`, or `-markdown`:
 
-Always execute non-interactively using `-c` with `-bail` (abort immediately on SQL error) and `-json` (for structured agent ingestion):
-
-| Primitive / Trap | Operational Hazard & Behavior | Required Affirmative Protocol |
+| Primitive / Redirect / Trap | Operational Hazard & Behavior | Required Affirmative Protocol |
 | :--- | :--- | :--- |
-| **Interactive Shell Hang** | Invoking bare `duckdb` opens an interactive TUI that hangs subshells | Always execute headless with `duckdb -json -bail -c "SQL"` |
-| **Streaming Output** | Loading multi-million row arrays into memory overflows subshell buffers | Use `duckdb -jsonlines -bail -c "SQL"` for streaming line-delimited records |
-| **Terminal Inspection** | Raw JSON is token-heavy when inspecting schema or statistics directly | Use `duckdb -markdown -c "SQL"` for compact terminal tables |
-| **Double-Quoted Path Trap** | Double quotes in SQL (`"data.parquet"`) parse as table or column identifiers | Always wrap file paths in single quotes: `FROM 'data.parquet'` |
-| **Unbounded Query Buffer** | Unbounded full-file queries crash terminal buffers and subshell memory | Always append `LIMIT 25` to exploratory queries |
-| **Out-Of-Memory (OOM) Circuit Breaker** | Analytical joins or large aggregations exceeding subshell RAM trigger OOM crash | If memory error occurs, prepend: `SET max_memory = '4GB'; SET temp_directory = '/tmp/duckdb.tmp';` |
+| **Better-Fit Redirects** | Overkill for single-pass edits, config trees, or prose docs | Route streaming CSV/JSONL edits to `mlr`, YAML/TOML/XML to `yq`, single JSON to `jq`, and PDF/DOCX/narrative spreadsheets to `docling`. |
+| **Interactive Shell Hang** | Running DuckDB without a query flag opens a blocking TUI | Execute headlessly with `duckdb -json -bail -c "SQL"` or `duckdb -json -bail -f query.sql`. |
+| **Streaming / Table Modes** | Large JSON arrays bloat memory; raw JSON slows visual checks | Use `duckdb -jsonlines -bail -c "SQL"` for streaming output and `duckdb -markdown -bail -c "SQL"` for compact tables. |
+| **SQL Path Quoting** | Double-quoted paths parse as identifiers instead of files | Always wrap file paths in single quotes: `FROM 'FILE.parquet'`. |
+| **Unbounded Query Buffer** | Unbounded scans flood terminal output and context windows | Inspect schema first with `DESCRIBE`, then append `LIMIT 25` to exploratory `SELECT` queries. |
+| **Offline Extension Breaker** | `excel`, `spatial`, `httpfs`, `iceberg`, `delta`, `sqlite` auto-install on first use (`parquet`/`json` are built-in) | If `INSTALL`/`LOAD` fails offline, check `SELECT extension_name, installed FROM duckdb_extensions();` and pivot to built-in formats or `uv run`. |
+| **OOM Circuit Breaker** | Large joins or sorts exceeding RAM abort the query | Prepend `SET max_memory = '4GB'; SET temp_directory = '.duckdb.tmp';` to spill cleanly to disk. |
 
----
+## 2. Ingest Formats & Messy-File Recovery Matrix
 
-## 2. Ingest Formats & Storage Engines Matrix
+DuckDB reads local, compressed, and remote files in-place with transparent decompression (`.gz`, `.zst`, `.bz2`, `.lz4`):
 
-DuckDB natively queries structured, semi-structured, geospatial, and database files in-place with transparent decompression:
-
-| Category | File Formats / Extensions | Engine Slicing & Scan Functions | Key Parameters & Capabilities |
+| Category | Formats / Schemes | Scan / Attach Syntax | Key & Messy-File Recovery Parameters |
 | :--- | :--- | :--- | :--- |
-| **Columnar / Tabular** | `.parquet`, `.arrow`, `.feather` | Direct `FROM 'PATH'`, `read_parquet()` | Predicate pushdown (row group skipping), min/max stats, column projection, `hive_partitioning = true`. |
-| **Delimited Text** | `.csv`, `.tsv`, `.psv`, `.txt` | Direct `FROM 'PATH'`, `read_csv()` | Multi-threaded parallel sniffer; auto-detects delimiter, header, types; handles `lazy_quotes = true`. |
-| **Semi-Structured** | `.json`, `.jsonl`, `.ndjson` | Direct `FROM 'PATH'`, `read_json_auto()` | Schema inference, nested struct/list conversion, arrow extraction (`->`, `->>`). |
-| **Compressed Streams** | `.gz`, `.zst`, `.bz2`, `.lz4` | Direct `FROM 'events.csv.gz'` | Transparent in-stream decompression without extracting to disk. |
-| **Data Lake Tables** | Apache Iceberg, Delta Lake | `iceberg_scan()`, `delta_scan()` | Metadata & manifest parsing, snapshot time-travel (`iceberg`, `delta` extensions). |
-| **Spreadsheets & GIS** | `.xlsx`, `.geojson`, `.shp`, `.gpkg` | `st_read('file.geojson', layer='layer')` | Direct Excel worksheet and GIS layer reads (`spatial` extension). |
-| **Attached Databases** | `.sqlite`, `.db`, PostgreSQL, MySQL | `ATTACH 'database.sqlite' AS db (TYPE SQLITE)` | Live cross-engine joins across external databases in a single SQL query (`ATTACH`). |
-| **Remote Object Stores** | `https://`, `s3://`, `gcs://`, `hf://` | `httpfs`, `azure`, `hf` extensions | HTTP range requests (downloads only requested column byte ranges via Secret Manager). |
+| **Columnar** | `.parquet`, `.arrow` | `read_parquet('DIR/*.parquet')` | Predicate pushdown, `hive_partitioning=true`, `union_by_name=true`, `filename=true`. |
+| **Delimited Text** | `.csv`, `.tsv`, `.psv` | `read_csv('FILE.csv')` | Auto-sniffer; recovery: `ignore_errors=true`, `all_varchar=true`, `sample_size=-1`, `strict_mode=false`, `null_padding=true`, `store_rejects=true`. |
+| **Semi-Structured** | `.json`, `.jsonl`, `.ndjson` | `read_json_auto('FILE.jsonl')` | Nested struct inference; recovery: `ignore_errors=true`, `sample_size=-1`, `maximum_object_size=67108864`, `format='newline_delimited'`. |
+| **Spreadsheets** | `.xlsx` (tabular) | `read_xlsx('FILE.xlsx')` | Core `excel` extension; params: `sheet='Sheet1'`, `header=true`, `range='A1:E50'`, `all_varchar=true`, `stop_at_empty=true`, `empty_as_varchar=true`, `ignore_errors=true`. |
+| **Geospatial** | `.geojson`, `.shp`, `.gpkg` | `st_read('FILE.geojson', layer='LAYER')` | Vector GIS layers and geometry functions (`spatial` extension). |
+| **Data Lakes** | Iceberg, Delta Lake | `iceberg_scan('DIR')`, `delta_scan('DIR')` | Manifest pruning and snapshot time-travel (`iceberg`, `delta` extensions). |
+| **Attached DBs** | `.sqlite`, `.db`, Postgres, MySQL | `ATTACH 'FILE.sqlite' AS db (TYPE SQLITE, READ_ONLY)` | Live cross-engine SQL joins; list tables via `SHOW ALL TABLES;` (`sqlite_scanner`, alias `sqlite`). |
+| **Remote Stores** | `https://`, `s3://`, `hf://`, `az://` | `FROM 'hf://datasets/ORG/REPO/FILE.parquet'` | Range-request reads via `httpfs` (handles `https://`, `s3://`, `hf://`) and `azure` extensions. |
 
----
+## 3. Schema Inspection & SQL Dialect Matrix
 
-## 3. SQL Dialect & Analytical Superpowers Matrix
+Prefer metadata/header inspection before running full-dataset profiling (`SUMMARIZE`) or heavy aggregations:
 
-DuckDB implements modern analytical extensions, window filters, vector math, and zero-copy export:
-
-| Category | Dialect Feature | Syntax Pattern | Behavioral Rule / Purpose |
+| Category | Feature | Syntax Pattern | Behavioral Rule / Purpose |
 | :--- | :--- | :--- | :--- |
-| **Projection** | Column Exclusion / Replacement | `SELECT * EXCLUDE (col_a) REPLACE (expr AS col_b)` | Modifies wildcard projection without listing all columns. |
-| | Dynamic Column Sets | `COLUMNS('regex_pattern')` | Matches and applies expressions across columns by regex or lambda. |
-| **Friendly Clauses** | `FROM`-First Syntax | `FROM 'data.parquet' WHERE status = 'err'` | Omits `SELECT *` as default projection. |
-| | Auto Group & Window Filter | `GROUP BY ALL`, `QUALIFY row_number() OVER (...) = 1` | Automatically groups non-aggregates; filters window functions without CTEs. |
-| **Joins & Reshape** | Temporal & Positional Joins | `ASOF JOIN ... ON t.ts >= q.ts`, `PIVOT`, `UNPIVOT` | Nearest timestamp match for time-series; direct declarative pivot/unpivot. |
-| **Multi-File Scan** | Schema Evolution & Lineage | `read_parquet('*.parquet', union_by_name = true, filename = true)` | Merges drifting schemas with null-fill and injects origin file path. |
-| **JSON Extraction** | Arrow Operators | `payload->'$.user.id'`, `payload->>'$.user.name'` | `->` returns JSON struct/array; `->>` returns unquoted VARCHAR. |
-| **Array & Vector** | Vector Similarity (AI) | `array_cosine_similarity(v1, v2)` | Fast cosine similarity across vector embeddings (`FLOAT[N]`). |
-| **Profiling & Stats** | Statistical Introspection | `SUMMARIZE SELECT * FROM 'data.parquet';` | Computes column types, null %, distinct count, avg, stddev in 1 pass. |
-| **Partitioned Export**| Hive Partitioned Export | `COPY (SELECT * FROM tbl) TO 'dir/' (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (dt))` | Streams query results into compressed partitioned directory. |
-
----
+| **Zero-Scan Inspect** | Schema & Catalog | `DESCRIBE SELECT * FROM 'FILE.parquet';` | Zero-row-scan schema/type check on Parquet (header/sample on CSV/JSON); use `SHOW ALL TABLES;` after `ATTACH`. |
+| **Full-Scan Profile** | Statistical Summary | `SUMMARIZE SELECT * FROM 'FILE.parquet';` | Full dataset scan computing min, max, approx_unique, avg, std, quantiles, and null %. |
+| **Projection** | Wildcard Modifiers | `SELECT * EXCLUDE (col_a) REPLACE (expr AS col_b)` | Drops or transforms columns without listing all names; use `COLUMNS('regex')` for bulk expressions. |
+| **Friendly SQL** | `FROM`-First & Filters | `FROM 'FILE.parquet' WHERE status = 'err'` | Omits `SELECT *`; combine `GROUP BY ALL` and `QUALIFY row_number() OVER (...) = 1` without CTEs. |
+| **Joins & Reshape** | Time-Series & Pivot | `ASOF JOIN ... ON t.ts >= q.ts`, `PIVOT`, `UNPIVOT` | Nearest-timestamp joins and declarative wide/long table reshaping. |
+| **JSON & Vectors** | Arrows & Cosine Sim | `payload->'$.user.id'`, `payload->>'$.user.name'` | `->` returns JSON, `->>` returns VARCHAR; `array_cosine_similarity(v1, v2)` scores `FLOAT[N]` vectors. |
+| **Partitioned Export** | Compressed Sink | `COPY (SELECT * FROM tbl) TO 'out/' (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (dt))` | Streams query results into ZSTD-compressed Hive-partitioned Parquet directories. |
 
 ## 4. High-Leverage Composite Examples
 
 ```bash
-# Stage 1: Multi-file Parquet triage with QUALIFY, EXCLUDE, and lineage tracking
+# Stage 1: Zero-scan schema check, then multi-file Parquet triage with QUALIFY and lineage
+duckdb -markdown -bail -c "DESCRIBE SELECT * FROM 'logs/2026/*.parquet';"
 duckdb -json -bail -c "
   FROM read_parquet('logs/*/*.parquet', union_by_name=true, filename=true)
-  SELECT * EXCLUDE (internal_hash),
-         payload->>'$.endpoint' AS endpoint
+  SELECT * EXCLUDE (internal_hash), payload->>'$.endpoint' AS endpoint
   WHERE status_code >= 400
-  QUALIFY row_number() OVER (PARTITION BY client_ip ORDER BY timestamp DESC) = 1
+  QUALIFY row_number() OVER (PARTITION BY client_ip ORDER BY ts DESC) = 1
   LIMIT 25;
 "
 
-# Stage 2: Out-of-core ZSTD-compressed Hive-partitioned export with row-count verification
+# Stage 2: Messy CSV recovery into ZSTD Hive-partitioned Parquet with row-count verification
 duckdb -bail -c "
-  SET max_memory = '4GB';
-  SET temp_directory = '/tmp/duckdb.tmp';
+  SET max_memory = '4GB'; SET temp_directory = '.duckdb.tmp';
   COPY (
-    SELECT * FROM read_csv('raw_events/*.csv.gz', auto_detect=true, union_by_name=true)
+    SELECT * FROM read_csv('raw/*.csv.gz', ignore_errors=true, all_varchar=true, sample_size=-1, strict_mode=false)
     WHERE event_type IS NOT NULL
-  ) TO 'lake/' (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (service, date), OVERWRITE_OR_IGNORE true);
+  ) TO 'lake/' (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (service, dt), OVERWRITE_OR_IGNORE);
 "
-duckdb -bail -c "SELECT count(*) FROM 'lake/*/*.parquet';"
+duckdb -json -bail -c "SELECT count(*) AS rows FROM 'lake/*/*.parquet';"
 
-# Stage 3: Vector similarity search over document embeddings
-duckdb -json -bail -c "
-  SELECT doc_id, title,
-         array_cosine_similarity(embedding, [0.023, -0.045, 0.112, 0.089]::FLOAT[4]) AS similarity
-  FROM 'embeddings.parquet'
-  ORDER BY similarity DESC
-  LIMIT 10;
+# Stage 3: Tabular Excel workbook & read-only SQLite cross-join inspection
+duckdb -markdown -bail -c "
+  ATTACH 'inventory.sqlite' AS inv (TYPE SQLITE, READ_ONLY);
+  SHOW ALL TABLES;
+  SELECT x.sku, x.qty, i.owner
+  FROM read_xlsx('q1_stock.xlsx', sheet='Summary', header=true, range='A1:D200', stop_at_empty=true, empty_as_varchar=true) AS x
+  JOIN inv.items AS i ON x.sku = i.sku
+  LIMIT 25;
 "
 ```
-

@@ -35,7 +35,7 @@
 * **`dpmpp_2m_sde_gpu`:** Higher creative variety; produces more dynamic variations on complex prompts.
 * **`euler`:** Fast and stable; excellent for Anima-Turbo and Anima-Aesthetic.
 * **`beta57` Scheduler (RES4LYF Node Pack):** Emphasizes low-noise timesteps for painterly textures and refined linework.
-* **Resolution Range:** Supports native resolutions between **$512 \times 512$** and **$1536 \times 1536$** pixels ($1024 \times 1024$ or $1344 \times 768$ recommended).
+* **Resolution Range:** Supports native resolutions between **512 × 512** and **1536 × 1536** pixels (1024 × 1024 or 1344 × 768 recommended).
 
 ---
 
@@ -50,9 +50,9 @@
 * **Zero Boilerplate Rule:** Do not include `masterpiece`, `best quality`, `safe`, or `score_*` tags. Start prompts directly with character count and visual anchors: `1girl, solo, ...`.
 
 ### 3. Artist & Key Designer Tag Syntax (`@` Prefix)
-* **Default Policy (LoRA-Ready):** Do **NOT** add artist or studio tags to primary baseline prompts by default unless explicitly requested by the user. Keeping prompts style-neutral allows the base model to render cleanly and makes prompts 100% compatible with LoRA style overwrites.
-* **Suggesting Artist Styles (Exploration & Iteration):** While keeping the primary prompt style-neutral, proactively recommend 1–2 compatible `@` artist tags in the **Iteration Pathway** or as optional stylistic upgrades (e.g. suggesting `@soejima shigenori` for sharp graphic game-art chiaroscuro, `@fuzichoco` for delicate fantasy layers, or `@redjuice` for sci-fi precision).
-* **When Instructed:** Always prefix artist names with `@` (e.g. `@soejima shigenori`, `@yamashita ikuto`). CircleStone Labs explicitly notes: *"You must put @ in front of the artist. The effect will be very weak if you don't."*
+* **Permitted & Encouraged for Style Direction:** Including 1–2 curated `@artist` tags is permitted whenever helpful to steer linework, shading, or color grading (e.g. `@soejima shigenori` for sharp graphic game-art chiaroscuro, `@fuzichoco` for delicate fantasy layers, or `@redjuice` for sci-fi precision).
+* **LoRA-Ready / Style-Neutral Option:** Omit `@artist` tags when the user specifically wants a style-neutral baseline or plans to stack a style LoRA on top.
+* **`@` Prefix Requirement:** Always prefix artist names with `@` (e.g. `@soejima shigenori`, `@yamashita ikuto`). CircleStone Labs explicitly notes: *"You must put @ in front of the artist. The effect will be very weak if you don't."*
 
 * **Syntax Rules for Artist Tags (AI Agent Directives):**
   - **Danbooru Surname-First Order:** Japanese creators are indexed surname-first: `@sadamoto yoshiyuki`, `@yamashita ikuto`, `@toriyama akira`, `@imaishi hiroyuki`, `@kubo tite`, `@murata range`, `@soejima shigenori`, `@yoshida akihiko`, `@amano yoshitaka`, `@miura kentaro`.
@@ -278,22 +278,22 @@ When prompting complex technical gear that predominantly exists in photographic 
 
 ## 7. Production-Ready Examples
 
-### Example 1: Atmospheric Anime (`@shinkai makoto` | `16:9` $1344 \times 768$ | `dpmpp_2m_sde_gpu` + `beta57`, 38 steps, CFG 4.0)
+### Example 1: Atmospheric Anime (`@shinkai makoto` | `16:9` 1344 × 768 | `dpmpp_2m_sde_gpu` + `beta57`, 38 steps, CFG 4.0)
 ```text
 1girl, solo, @shinkai makoto, astronomy researcher, observatory, brass telescope, twilight, starry sky, cel shading, anime screencap, 2d, clean lineart, vibrant anime aesthetic, Foreground: copper dome shutter edges dissolve in soft defocus. In the midground, the 24-year-old astronomy researcher shifts her weight onto her back heel, fingers turning the brass focus wheel with firm tactile resistance. Analytical focus tightens her inner brow with taut lower eyelids and a pinpoint star reflection. A 2600K amber horizon gradient melts into deep 8000K indigo night across distant cumulonimbus clouds.
 ```
 
-### Example 2: Kinetic Action (`@imaishi hiroyuki, @soejima shigenori` | `16:9` $1344 \times 768$ | `dpmpp_2m_sde_gpu` + `beta57`, 38 steps, CFG 4.5)
+### Example 2: Kinetic Action (`@imaishi hiroyuki, @soejima shigenori` | `16:9` 1344 × 768 | `dpmpp_2m_sde_gpu` + `beta57`, 38 steps, CFG 4.5)
 ```text
 1boy, solo, @imaishi hiroyuki, @soejima shigenori, martial artist, sleeveless dogi, sash, wrist wraps, tsurime, jump kick, midair, from below, dynamic angle, dynamic foreshortening, cel shading, anime screencap, 2d, In the foreground, an out-of-focus vortex of glowing crimson maple leaves whips across the lens. In the midground, a 22-year-old martial artist leaps into a flying spin kick with twisted torso, clamping his lead fist and tightening his jaw in focused defiance. Crisp 3000K sunset rim light carves his silhouette against 8000K cyan wind glow as distant crags dissolve into soft twilight bokeh.
 ```
 
-### Example 3: Painterly Botanical Fantasy (`@yoshida akihiko, @fuzichoco` | `4:5` $896 \times 1152$ | `er_sde` + `beta57`, 38 steps, CFG 4.0)
+### Example 3: Painterly Botanical Fantasy (`@yoshida akihiko, @fuzichoco` | `4:5` 896 × 1152 | `er_sde` + `beta57`, 38 steps, CFG 4.0)
 ```text
 1girl, solo, @yoshida akihiko, @fuzichoco, tareme, linen tunic, leather satchel, woven basket, ancient woodland, depth of field, Foreground: out-of-focus ferns frame the path. In the midground, the 26-year-old herbalist strides along the mossy trail in graceful contrapposto, delicate fingertips supporting the wicker handle, as a serene smile lifts her cheeks with relaxed lips. Dappled 4800K canopy sunbeams illuminate her shoulders against soft spore luminescence, while towering background tree roots dissolve into creamy circular bokeh discs.
 ```
 
-### Example 4: Multi-Character Asymmetric Staging (`@shinkai makoto, @soejima shigenori` | `16:9` $1344 \times 768$ | `dpmpp_2m_sde_gpu` + `beta57`, 38 steps, CFG 4.0)
+### Example 4: Multi-Character Asymmetric Staging (`@shinkai makoto, @soejima shigenori` | `16:9` 1344 × 768 | `dpmpp_2m_sde_gpu` + `beta57`, 38 steps, CFG 4.0)
 ```text
 1boy, 1girl, wide shot, scenery, standing side by side, alchemy workshop, alembic, potions, window, airship, short hair, silver hair, braided hair, amber hair, robe, apron, rolled sleeves, @shinkai makoto, @soejima shigenori, cel shading, anime screencap, 2d, clean lineart, vibrant anime aesthetic, In a sunlit fantasy alchemy workshop, the 24-year-old male scholar on the left stands in a dark navy robe with short silver hair, his inner brows pinched tight and lower eyelids taut as his steady fingertips decant a glowing 9000K azure vial into the brass vessel with fine tweezers, while across the room on the right, the 22-year-old female assistant in a cream linen apron and braided amber hair leans over the timber sill, eyes wide with delight as her outstretched arm points toward the distant floating vessel, enveloped in warm 3000K golden sunlight.
 ```
