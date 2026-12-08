@@ -167,6 +167,10 @@ export async function runPermissionsGateTests() {
     assert.ok(isGlobalSkillPath(`${home}/.pi/agent/skills/my-skill/SKILL.md`));
     assert.ok(isPiDocsOrPackagePath("~/.pi/agent/install/releases/1.5.0/node_modules/@earendil-works/pi-coding-agent/docs/extensions.md"));
     assert.ok(isReadExemptPath("~/.pi/agent/install/releases/1.5.0/node_modules/@earendil-works/pi-coding-agent/README.md"));
+    assert.ok(isPiDocsOrPackagePath("~\\.pi\\agent\\npm\\node_modules\\pi-subagents\\skills\\pi-subagents\\SKILL.md"));
+    assert.ok(isReadExemptPath("~/.pi/agent/npm/node_modules/pi-subagents/docs/workflows.md"));
+    assert.equal(isPiDocsOrPackagePath("~/.pi/agent/npm/package.json"), false, "Parent npm dir outside node_modules must not be exempt");
+    assert.equal(isReadExemptPath("~/.pi/agent/npm/node_modules/../../auth.json"), false, "Traversal out of npm/node_modules must not be exempt");
     assert.equal(isGlobalSkillPath("~/.config/secret"), false, "Non-skill path must return false");
     assert.equal(isReadExemptPath("~/.pi/agent/extensions/permissions-gate.ts"), false, "Active extensions dir must not be exempt");
     assert.equal(isGlobalSkillPath("/etc/passwd"), false);
@@ -314,6 +318,20 @@ export async function runPermissionsGateTests() {
       headlessCtx
     );
     assert.equal(resWritePiDoc?.block, true, "Writing to Pi documentation must be blocked");
+
+    // Reading installed Pi npm packages (e.g. pi-subagents skills/docs/code) is allowed, writing is blocked
+    const piSubagentsSkillPath = "~\\.pi\\agent\\npm\\node_modules\\pi-subagents\\skills\\pi-subagents\\SKILL.md";
+    const resReadSubagentsSkill = await toolCallHook(
+      { type: "tool_call", toolName: "read", name: "read", input: { path: piSubagentsSkillPath } },
+      headlessCtx
+    );
+    assert.equal(resReadSubagentsSkill, undefined, "Reading installed Pi npm package skills must be allowed without gating");
+
+    const resWriteSubagentsSkill = await toolCallHook(
+      { type: "tool_call", toolName: "write", name: "write", input: { path: piSubagentsSkillPath, content: "modified" } },
+      headlessCtx
+    );
+    assert.equal(resWriteSubagentsSkill?.block, true, "Writing to installed Pi npm packages must be blocked");
 
     // Reading Pi clipboard image pastes in Temp is allowed without prompt (full os.tmpdir() path and ~ shorthand)
     const clipboardFullPng = path.join(os.tmpdir(), "pi-clipboard-5d205eac-dd4d-43ed-82ca-f5177d8d4e72.png");

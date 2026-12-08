@@ -1,6 +1,6 @@
 ---
 name: duckdb
-description: Default in-process SQL engine for analytics, aggregations, and joins across Parquet, CSV, JSONL, XLSX, and SQLite files (e.g. duckdb -json -bail -c SELECT * FROM FILE.parquet LIMIT 10).
+description: Default in-process SQL engine for analytics, aggregations, and joins across Parquet, CSV, JSONL, XLSX, and SQLite files; always prefer -json for compact low-token output (e.g. duckdb -json -bail -c SELECT * FROM FILE.parquet LIMIT 10).
 ---
 
 # DuckDB CLI & SQL Capabilities Reference
@@ -9,13 +9,13 @@ In-process vectorized SQL OLAP engine for querying Parquet, CSV, JSONL, XLSX, SQ
 
 ## 1. Execution Primitives, Better-Fit Redirects & Circuit Breakers
 
-Always run headlessly with `-c` (or `-f FILE.sql` on Windows PowerShell when SQL has nested quotes or dollar signs), `-bail` (abort on first SQL error), and `-json`, `-jsonlines`, or `-markdown`:
+Always run headlessly with `-json` (compact, lowest-token structured output), `-bail` (abort on first SQL error), and `-c` (or `-f FILE.sql` on Windows PowerShell when SQL has nested quotes or dollar signs):
 
 | Primitive / Redirect / Trap | Operational Hazard & Behavior | Required Affirmative Protocol |
 | :--- | :--- | :--- |
 | **Better-Fit Redirects** | Overkill for single-pass edits, config trees, or prose docs | Route streaming CSV/JSONL edits to `mlr`, YAML/TOML/XML to `yq`, single JSON to `jq`, and PDF/DOCX/narrative spreadsheets to `docling`. |
+| **Token-Efficient Output** | Default ASCII box tables and padded Markdown tables waste tokens on borders, alignment whitespace, and type headers | Always default to `duckdb -json -bail -c "SQL"` (including `DESCRIBE` and `COPY`); use `duckdb -jsonlines -bail -c "SQL"` only for large streaming results, and use Markdown tables only when the user explicitly requests rendered table output. |
 | **Interactive Shell Hang** | Running DuckDB without a query flag opens a blocking TUI | Execute headlessly with `duckdb -json -bail -c "SQL"` or `duckdb -json -bail -f query.sql`. |
-| **Streaming / Table Modes** | Large JSON arrays bloat memory; raw JSON slows visual checks | Use `duckdb -jsonlines -bail -c "SQL"` for streaming output and `duckdb -markdown -bail -c "SQL"` for compact tables. |
 | **SQL Path Quoting** | Double-quoted paths parse as identifiers instead of files | Always wrap file paths in single quotes: `FROM 'FILE.parquet'`. |
 | **Unbounded Query Buffer** | Unbounded scans flood terminal output and context windows | Inspect schema first with `DESCRIBE`, then append `LIMIT 25` to exploratory `SELECT` queries. |
 | **Offline Extension Breaker** | `excel`, `spatial`, `httpfs`, `iceberg`, `delta`, `sqlite` auto-install on first use (`parquet`/`json` are built-in) | If `INSTALL`/`LOAD` fails offline, check `SELECT extension_name, installed FROM duckdb_extensions();` and pivot to built-in formats or `uv run`. |
@@ -54,7 +54,7 @@ Prefer metadata/header inspection before running full-dataset profiling (`SUMMAR
 
 ```bash
 # Stage 1: Zero-scan schema check, then multi-file Parquet triage with QUALIFY and lineage
-duckdb -markdown -bail -c "DESCRIBE SELECT * FROM 'logs/2026/*.parquet';"
+duckdb -json -bail -c "DESCRIBE SELECT * FROM 'logs/2026/*.parquet';"
 duckdb -json -bail -c "
   FROM read_parquet('logs/*/*.parquet', union_by_name=true, filename=true)
   SELECT * EXCLUDE (internal_hash), payload->>'$.endpoint' AS endpoint
@@ -64,7 +64,7 @@ duckdb -json -bail -c "
 "
 
 # Stage 2: Messy CSV recovery into ZSTD Hive-partitioned Parquet with row-count verification
-duckdb -bail -c "
+duckdb -json -bail -c "
   SET max_memory = '4GB'; SET temp_directory = '.duckdb.tmp';
   COPY (
     SELECT * FROM read_csv('raw/*.csv.gz', ignore_errors=true, all_varchar=true, sample_size=-1, strict_mode=false)
@@ -74,7 +74,7 @@ duckdb -bail -c "
 duckdb -json -bail -c "SELECT count(*) AS rows FROM 'lake/*/*.parquet';"
 
 # Stage 3: Tabular Excel workbook & read-only SQLite cross-join inspection
-duckdb -markdown -bail -c "
+duckdb -json -bail -c "
   ATTACH 'inventory.sqlite' AS inv (TYPE SQLITE, READ_ONLY);
   SHOW ALL TABLES;
   SELECT x.sku, x.qty, i.owner

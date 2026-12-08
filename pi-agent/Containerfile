@@ -23,18 +23,32 @@ FROM docker.io/library/archlinux:latest
 # TruffleHog binary for secret-scanning skill (supports --no-verification offline)
 COPY --from=ghcr.io/trufflesecurity/trufflehog:latest /usr/bin/trufflehog /usr/local/bin/trufflehog
 
+# Optional extra CA certificates
+COPY certs/ /tmp/extra-certs/
+RUN find /tmp/extra-certs -maxdepth 1 -type f \( -name '*.crt' -o -name '*.pem' \) -exec sh -c ' \
+        for f; do \
+            tr -d "\r" < "$f" > "/etc/ca-certificates/trust-source/anchors/$(basename "${f%.*}").crt"; \
+        done' _ {} + \
+    && rm -rf /tmp/extra-certs \
+    && update-ca-trust
+
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     PAGER=cat \
     GIT_PAGER=cat \
     UV_LINK_MODE=copy \
+    UV_SYSTEM_CERTS=true \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
+    NPM_CONFIG_CAFILE=/etc/ssl/certs/ca-certificates.crt \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     GHIDRA_INSTALL_DIR=/opt/ghidra \
     PATH="/home/pi/.pi/agent/bin:/home/pi/.local/bin:/opt/ghidra/support:/usr/bin/vendor_perl:${PATH}"
 
 # Core CLI toolchain, media tools, build essentials, Python libraries, Ghidra/radare2, and forensics tools
-RUN pacman -Syu --noconfirm --needed \
+RUN pacman -Syu --noconfirm --needed --disable-download-timeout \
         7zip \
         ast-grep \
         bandit \
@@ -178,6 +192,9 @@ RUN uv tool install semgrep \
     && uv cache clean \
     && mkdir -p /home/pi/.local/share/OpenSCAD/libraries \
     && git clone --depth=1 https://github.com/BelfrySCAD/BOSL2.git /home/pi/.local/share/OpenSCAD/libraries/BOSL2
+
+# Pre-install DuckDB sqlite_scanner extension for offline vault.sqlite queries
+RUN duckdb -c "INSTALL sqlite_scanner; LOAD sqlite_scanner;"
 
 # Allow git operations on host-mounted /workspace (NTFS permissions & CRLF handling)
 # and keep project-level uv venvs in Linux-native storage, separate from Windows .venv

@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 # Import sibling pii_scan.py regardless of current working directory
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pii_scan
 
@@ -129,25 +130,75 @@ def test_decode_bioes_handles_standalone_s_tags_orphans_and_whitespace_spans():
     ]
 
 
+def test_decode_bioes_does_not_fuse_backward_sliding_window_jump():
+    # Window 1 leaves an unclosed B- at [40, 46]; Window 2 restarts earlier at [10, 15] with I-
+    text = "x" * 10 + "Alice" + (" " * 25) + "Marcus"
+    raw = [
+        {"entity": "B-private_person", "start": 40, "end": 46, "score": 0.92},
+        {"entity": "I-private_person", "start": 10, "end": 15, "score": 0.90},
+    ]
+    spans = pii_scan.decode_bioes_spans(raw, text)
+    assert [(s["start"], s["end"], s["text"]) for s in spans] == [
+        (40, 46, "Marcus"),
+        (10, 15, "Alice"),
+    ]
+
+
+def test_dedupe_window_spans_collapses_exact_and_partial_overlaps_and_keeps_adjacent():
+    spans = [
+        # Exact sliding-window duplicate (higher score 0.99 should win)
+        {"category": "PRIVATE_EMAIL", "start": 10, "end": 30, "score": 0.95, "text": "alice@example.org"},
+        {"category": "PRIVATE_EMAIL", "start": 10, "end": 30, "score": 0.99, "text": "alice@example.org"},
+        # Clipped boundary partial duplicate ("Marcus" inside "Marcus Sterling")
+        {"category": "PRIVATE_PERSON", "start": 50, "end": 56, "score": 0.98, "text": "Marcus"},
+        {"category": "PRIVATE_PERSON", "start": 50, "end": 65, "score": 0.93, "text": "Marcus Sterling"},
+        # Partial wobble overlap on same category (longer wins)
+        {"category": "PRIVATE_ADDRESS", "start": 100, "end": 120, "score": 0.94, "text": "1422 Victoria Street"},
+        {"category": "PRIVATE_ADDRESS", "start": 110, "end": 140, "score": 0.92, "text": "ria Street, Potts Point, NSW"},
+        # Adjacent non-overlapping same-category span must stay separate
+        {"category": "PRIVATE_EMAIL", "start": 31, "end": 48, "score": 0.97, "text": "bob@example.org"},
+        # Overlapping DIFFERENT category must stay separate
+        {"category": "PRIVATE_PERSON", "start": 10, "end": 15, "score": 0.91, "text": "alice"},
+    ]
+    deduped, total_dups = pii_scan.dedupe_window_spans(spans)
+
+    assert total_dups == 3
+    assert [(s["category"], s["start"], s["end"], s["window_dups"]) for s in deduped] == [
+        ("PRIVATE_PERSON", 10, 15, 0),
+        ("PRIVATE_EMAIL", 10, 30, 1),
+        ("PRIVATE_EMAIL", 31, 48, 0),
+        ("PRIVATE_PERSON", 50, 65, 1),
+        ("PRIVATE_ADDRESS", 110, 140, 1),
+    ]
+    # Exact dup kept higher confidence score
+    assert deduped[1]["score"] == pytest.approx(0.99)
+
+
 # ---------------------------------------------------------------------------
-# 4. Line snippet truncation
+# 4. Line snippet truncation & offset metadata
 # ---------------------------------------------------------------------------
 
 def test_line_snippet_passthrough_and_centered_truncation():
     short = "email: alice@example.org"
-    assert pii_scan.line_snippet(short, 7, 24, max_len=300) == short
+    snip, off, trunc = pii_scan.line_snippet(short, 7, 24, max_len=300)
+    assert (snip, off, trunc) == (short, 0, False)
 
     needle = "alice@example.org"
     long_line = ("a" * 250) + needle + ("z" * 250)
-    snip = pii_scan.line_snippet(long_line, 250, 250 + len(needle), max_len=100)
+    snip, off, trunc = pii_scan.line_snippet(long_line, 250, 250 + len(needle), max_len=100)
     assert needle in snip
+    assert trunc is True
+    assert off > 0
+    assert long_line[off : off + 100] == snip[3:-3]
     assert snip.startswith("...") and snip.endswith("...")
     assert len(snip) == 106  # 100 chars + "..." + "..."
 
-    start_snip = pii_scan.line_snippet(needle + ("z" * 300), 0, len(needle), max_len=50)
+    start_snip, start_off, start_trunc = pii_scan.line_snippet(needle + ("z" * 300), 0, len(needle), max_len=50)
+    assert start_off == 0 and start_trunc is True
     assert not start_snip.startswith("...") and start_snip.endswith("...")
 
-    end_snip = pii_scan.line_snippet(("a" * 300) + needle, 300, 300 + len(needle), max_len=50)
+    end_snip, end_off, end_trunc = pii_scan.line_snippet(("a" * 300) + needle, 300, 300 + len(needle), max_len=50)
+    assert end_off == len(("a" * 300) + needle) - 50 and end_trunc is True
     assert end_snip.startswith("...") and not end_snip.endswith("...")
 
 
@@ -192,14 +243,41 @@ def test_scan_text_multiline_context_after_and_filtering():
     f = findings[0]
     assert f["line_num"] == 2
     assert f["end_line"] == 4
+    assert f["col_start"] == 0
+    assert f["col_end"] == len("Australia")
+    assert f["char_start"] == addr_start
+    assert f["char_end"] == addr_end
+    assert f["line_len"] == len("Apartment 12B, 88 Harbour View Road")
+    assert f["line_content_truncated"] is False
+    assert f["snippet_offset"] == 0
     assert f["category"] == "PRIVATE_ADDRESS"
     assert f["context_before"] == ["Header line"]
     # Must slice AFTER end_line (line 4 -> line 5), NOT after start_line (line 2 -> line 3)
     assert f["context_after"] == ["After address line"]
 
-    no_ctx = pii_scan.scan_text("email.eml", text, fake_classifier, context=0)
+    # Default context is now 0 (omits context arrays)
+    no_ctx = pii_scan.scan_text("email.eml", text, fake_classifier)
     assert "context_before" not in no_ctx[0]
     assert "context_after" not in no_ctx[0]
+
+
+def test_scan_text_filters_low_confidence_before_dedup():
+    text = "Contact Marcus Sterling today"
+    start = text.index("Marcus Sterling")
+
+    def fake_clf(_inp, aggregation_strategy="none"):
+        return [
+            # Longer low-confidence span must NOT shadow shorter high-confidence span
+            {"entity": "S-private_person", "start": start, "end": start + 15, "score": 0.40},
+            {"entity": "S-private_person", "start": start, "end": start + 6, "score": 0.99},
+        ]
+
+    findings = pii_scan.scan_text("doc.txt", text, fake_clf, min_conf=0.75)
+    assert len(findings) == 1
+    assert findings[0]["text"] == "Marcus"
+    assert findings[0]["col_start"] == start
+    assert findings[0]["col_end"] == start + 6
+    assert text[findings[0]["col_start"]:findings[0]["col_end"]] == "Marcus"
 
 
 def test_scan_text_skips_classifier_on_whitespace_only():
@@ -312,7 +390,11 @@ def test_main_streams_pure_jsonl_to_stdout_and_summary_to_stderr(tmp_path: Path,
     def fake_loader(_device, _max_tokens):
         def fake_clf(text, aggregation_strategy="none"):
             s = text.index("alice@example.org")
-            return [{"entity": "S-private_email", "start": s, "end": s + 17, "score": 0.99}]
+            return [
+                {"entity": "S-private_email", "start": s, "end": s + 17, "score": 0.99},
+                # Simulate sliding-window duplicate
+                {"entity": "S-private_email", "start": s, "end": s + 17, "score": 0.95},
+            ]
         return fake_clf
 
     monkeypatch.setattr(pii_scan, "load_classifier", fake_loader)
@@ -327,5 +409,40 @@ def test_main_streams_pure_jsonl_to_stdout_and_summary_to_stderr(tmp_path: Path,
     assert record["category"] == "PRIVATE_EMAIL"
     assert record["text"] == "alice@example.org"
     assert record["line_num"] == 2
-    assert record["context_before"] == ["Owner: Alice Smith"]
-    assert "[*] Complete: 1 findings across 1/1 files." in captured.err
+    assert record["col_start"] == 7
+    assert record["col_end"] == 24
+    assert record["window_dups"] == 1
+    assert "context_before" not in record
+    assert "window_dups: 1" in captured.err
+    assert "[*] Complete: 1 findings across 1/1 files (window_dups: 1)." in captured.err
+
+
+def test_main_writes_output_file_and_manifest(tmp_path: Path, monkeypatch, capsys):
+    sample = tmp_path / "doc.txt"
+    sample.write_text("Email: alice@example.org\n", encoding="utf-8")
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    out_file = tmp_path / "out" / "raw.jsonl"
+    manifest_file = tmp_path / "out" / "manifest.jsonl"
+
+    def fake_loader(_device, _max_tokens):
+        def fake_clf(text, aggregation_strategy="none"):
+            s = text.index("alice@example.org")
+            return [{"entity": "S-private_email", "start": s, "end": s + 17, "score": 0.99}]
+        return fake_clf
+
+    monkeypatch.setattr(pii_scan, "load_classifier", fake_loader)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["pii_scan.py", str(tmp_path), "-o", str(out_file), "--manifest", str(manifest_file), "-C", "1"],
+    )
+
+    pii_scan.main()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    rows = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["context_before"] == []
+    manifest = [json.loads(line) for line in manifest_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    statuses = {Path(m["file"]).name: m["status"] for m in manifest}
+    assert statuses == {"doc.txt": "scanned", "empty.txt": "skipped"}

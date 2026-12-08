@@ -403,7 +403,7 @@ Function CleanStartupNagware {
 }
 
 Function EnableDeveloperErgonomics {
-    Write-Output "Enabling Taskbar 'End Task' option and unprivileged Symlinks..."
+    Write-Output "Enabling Taskbar 'End Task' option, unprivileged Symlinks, and Python UTF-8 mode..."
     # Add 'End Task' to right-click menu on Taskbar icons
     $devTaskbar = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings"
     If (!(Test-Path $devTaskbar)) { New-Item -Path $devTaskbar -Force | Out-Null }
@@ -413,6 +413,9 @@ Function EnableDeveloperErgonomics {
     $devMode = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
     If (!(Test-Path $devMode)) { New-Item -Path $devMode -Force | Out-Null }
     Set-ItemProperty -Path $devMode -Name "AllowDevelopmentWithoutDevLicense" -Value 1 -Type DWord -Force
+
+    # Force UTF-8 mode for Python file I/O and stdio across all shells and agent subshells
+    [Environment]::SetEnvironmentVariable("PYTHONUTF8", "1", "Machine")
 }
 
 Function DisableDeliveryOptimizationP2P {

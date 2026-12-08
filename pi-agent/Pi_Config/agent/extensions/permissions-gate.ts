@@ -309,7 +309,8 @@ export function isGlobalSkillPath(targetPath: string): boolean {
 
 /**
  * Checks if a target path is inside Pi's own installed package/releases directory
- * (where Pi's README.md, docs/, examples/, schemas/, and dist/ reside).
+ * or installed Pi npm packages (`~/.pi/agent/npm/node_modules`), where Pi's and
+ * package README.md, docs/, skills/, prompts/, schemas/, and code reside.
  */
 export function isPiDocsOrPackagePath(targetPath: string): boolean {
   if (!targetPath) return false;
@@ -317,13 +318,19 @@ export function isPiDocsOrPackagePath(targetPath: string): boolean {
   const home = os.homedir().replace(/\\/g, "/").toLowerCase();
   const norm = normalizePath(targetPath).toLowerCase();
 
-  const allowedDirs = [`${home}/.pi/agent/install/releases`];
+  const allowedDirs = [
+    `${home}/.pi/agent/install/releases`,
+    `${home}/.pi/agent/npm/node_modules`
+  ];
 
   try {
     if (typeof getAgentDir === "function") {
-      const agentReleases = `${normalizePath(getAgentDir()).toLowerCase()}/install/releases`;
-      if (!allowedDirs.includes(agentReleases)) {
-        allowedDirs.push(agentReleases);
+      const agentDir = normalizePath(getAgentDir()).toLowerCase();
+      for (const rel of ["install/releases", "npm/node_modules"]) {
+        const dir = `${agentDir}/${rel}`;
+        if (!allowedDirs.includes(dir)) {
+          allowedDirs.push(dir);
+        }
       }
     }
     if (typeof getPackageDir === "function") {

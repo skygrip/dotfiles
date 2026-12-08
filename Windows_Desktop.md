@@ -61,7 +61,7 @@ Run the functions in [Win11-Setup.ps1](Win11-Setup.ps1) as Administrator:
   - Sets WDDM GPU TDR timeout (`TdrDelay` / `TdrDdiDelay`) to 30 seconds
   - Disables Microsoft Edge Startup Boost and background processes
 - Developer, Privacy & Gaming Tweaks:
-  - Enables Taskbar "End Task" option and Windows Developer Mode (native symlinks)
+  - Enables Taskbar "End Task" option, Windows Developer Mode (native symlinks), and machine-wide `PYTHONUTF8=1`
   - Restricts Delivery Optimization to HTTP-only (disables P2P uploads)
   - Disables background Xbox GameDVR recording and Windows Widgets (`WebExperience`)
   - Removes Logitech Download Assistant (`LDA`) startup nagware stub
@@ -831,6 +831,9 @@ Use the `--default` flag to make python.exe available for general shell commands
 ```powershell
 winget install -e --id astral-sh.uv
 uv python install 3.13 --default
+
+# Force UTF-8 mode for Python file I/O and stdio on Windows
+[Environment]::SetEnvironmentVariable("PYTHONUTF8", "1", "User")
 ```
 
 Pre-install global essential libraries for AI agents & general scripts:

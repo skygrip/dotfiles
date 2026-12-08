@@ -11,7 +11,8 @@
       - Mount mode:  rw (Read/Write workspace) | overlay (:O copy-on-write) | ro (Read-only)
                      add -Scratch with overlay/ro to mount a writable .scratch folder
       - Network:     host (Internet + local llama-swap on 127.0.0.1:8080)
-                     or -Offline (NO internet, ONLY 127.0.0.1:8080 via pasta --splice-only)
+                     or -Offline (NO internet, ONLY forwarded LLM ports via pasta --splice-only
+                     + automatic Podman Machine SSH reverse tunnel for WSL2 NAT mode)
       - Lifecycle:   ephemeral (--rm) unless -Name is given (persistent container with its own Pi sessions)
       - Cache:       pi-cache volume (:rw when online, :ro when -Offline)
       - Auth:        ~/.pi/agent/auth.json mounted :ro when online (omitted when -Offline)
@@ -23,6 +24,10 @@
 .EXAMPLE
     .\pi-sandbox.ps1 -Mode overlay -Offline
     Copy-on-write overlay (:O), NO internet, local llama-swap only, ephemeral (--rm).
+
+.EXAMPLE
+    .\pi-sandbox.ps1 -Mode overlay -Offline -LlmForward 8081:192.168.1.50:8080
+    Offline sandbox with local llama-swap on :8080 plus a LAN LLM endpoint on :8081.
 
 .EXAMPLE
     .\pi-sandbox.ps1 -Mode rw -Name refactor-auth
@@ -58,8 +63,22 @@ param(
     [string]$Workspace = (Get-Location).Path,
 
     [Parameter(ParameterSetName = "Run")]
+    [Parameter(ParameterSetName = "Resume")]
+    [ValidateNotNullOrEmpty()]
+    [string]$LlamaSwapHost = "127.0.0.1",
+
+    [Parameter(ParameterSetName = "Run")]
+    [Parameter(ParameterSetName = "Resume")]
     [ValidateRange(1, 65535)]
     [int]$LlamaSwapPort = 8080,
+
+    [Parameter(ParameterSetName = "Run")]
+    [Parameter(ParameterSetName = "Resume")]
+    [string[]]$LlmForward = @(),
+
+    [Parameter(ParameterSetName = "Run")]
+    [Parameter(ParameterSetName = "Resume")]
+    [switch]$NoTunnel,
 
     [Parameter(ParameterSetName = "Run")]
     [switch]$NoCache,
@@ -138,19 +157,130 @@ function Get-SandboxContainers {
     return ,$items
 }
 
-function Resume-SandboxContainer([string]$Target) {
+function Get-TunnelVmPort([int]$ContainerPort) {
+    return ($ContainerPort -le 55535) ? ($ContainerPort + 10000) : ($ContainerPort - 10000)
+}
+
+function Resolve-LlmForwards([string]$PrimaryHost, [int]$PrimaryPort, [string[]]$ExtraSpecs) {
+    $forwards = @()
+    $seenContainerPorts = @{}
+    $seenVmPorts = @{}
+
+    $addForward = {
+        param([int]$ContainerPort, [string]$TargetHost, [int]$TargetPort)
+        if ($ContainerPort -lt 1 -or $ContainerPort -gt 65535 -or $TargetPort -lt 1 -or $TargetPort -gt 65535) {
+            throw "Invalid port in LLM forward '${ContainerPort}:${TargetHost}:${TargetPort}' (must be 1-65535)."
+        }
+        $vmPort = Get-TunnelVmPort $ContainerPort
+        if ($seenContainerPorts.ContainsKey($ContainerPort)) {
+            throw "Duplicate container port '$ContainerPort' in LLM forwards."
+        }
+        if ($seenVmPorts.ContainsKey($vmPort)) {
+            throw "Tunnel VM port collision ($vmPort) for container port '$ContainerPort'."
+        }
+        $seenContainerPorts[$ContainerPort] = $true
+        $seenVmPorts[$vmPort] = $true
+        return [PSCustomObject]@{
+            ContainerPort = $ContainerPort
+            VmPort        = $vmPort
+            TargetHost    = $TargetHost
+            TargetPort    = $TargetPort
+        }
+    }
+
+    $forwards += (& $addForward $PrimaryPort $PrimaryHost $PrimaryPort)
+
+    foreach ($spec in $ExtraSpecs) {
+        if ([string]::IsNullOrWhiteSpace($spec)) { continue }
+        $trimmed = $spec.Trim()
+        if ($trimmed -match "^(\d+)$") {
+            $port = [int]$Matches[1]
+            $forwards += (& $addForward $port "127.0.0.1" $port)
+        } elseif ($trimmed -match "^(\d+):(\[[^\]]+\]|[^:]+):(\d+)$") {
+            $forwards += (& $addForward ([int]$Matches[1]) $Matches[2] ([int]$Matches[3]))
+        } else {
+            throw "Invalid -LlmForward spec '$spec'. Expected 'containerPort:targetHost:targetPort' (e.g. '8081:192.168.1.50:8080') or 'port'."
+        }
+    }
+
+    return ,$forwards
+}
+
+function Get-PodmanMachineSshConfig {
+    $raw = (& $Podman machine inspect --format "{{.SSHConfig.IdentityPath}}|{{.SSHConfig.Port}}|{{.SSHConfig.RemoteUsername}}" 2>$null)
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $line = ($raw -join "`n").Trim()
+    if ([string]::IsNullOrWhiteSpace($line)) { return $null }
+    $parts = $line -split "\|", 3
+    if ($parts.Count -lt 3 -or [string]::IsNullOrWhiteSpace($parts[0]) -or $parts[1] -notmatch "^\d+$" -or [string]::IsNullOrWhiteSpace($parts[2])) {
+        return $null
+    }
+    return [PSCustomObject]@{
+        IdentityPath = $parts[0].Trim()
+        Port         = [int]$parts[1].Trim()
+        Username     = $parts[2].Trim()
+    }
+}
+
+function Start-LlmTunnel([object[]]$Forwards, [object]$SshConfig) {
+    if (-not $SshConfig -or -not $Forwards -or $Forwards.Count -eq 0) { return $null }
+    $sshCmd = Get-Command ssh -ErrorAction SilentlyContinue
+    if (-not $sshCmd) {
+        Write-Warning "OpenSSH client (ssh) not found on PATH; skipping Podman VM LLM reverse tunnel."
+        return $null
+    }
+
+    $sshArgs = @(
+        "-N",
+        "-i", $SshConfig.IdentityPath,
+        "-p", "$($SshConfig.Port)",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=NUL",
+        "-o", "BatchMode=yes",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "ExitOnForwardFailure=no"
+    )
+    foreach ($fwd in $Forwards) {
+        $target = ($fwd.TargetHost -match ":" -and -not $fwd.TargetHost.StartsWith("[")) ? "[$($fwd.TargetHost)]" : $fwd.TargetHost
+        $sshArgs += @("-R", "127.0.0.1:$($fwd.VmPort):${target}:$($fwd.TargetPort)")
+    }
+    $sshArgs += "$($SshConfig.Username)@127.0.0.1"
+
+    $proc = Start-Process -FilePath $sshCmd.Source -ArgumentList $sshArgs -WindowStyle Hidden -PassThru
+    Start-Sleep -Milliseconds 300
+    return $proc
+}
+
+function Stop-LlmTunnel($Process) {
+    if ($Process -and -not $Process.HasExited) {
+        Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Resume-SandboxContainer([string]$Target, [object[]]$Forwards = @()) {
     $running = (& $Podman inspect -f "{{.State.Running}}" $Target 2>$null)
     if ($LASTEXITCODE -ne 0) {
         throw "Container '$Target' not found. Run '.\pi-sandbox.ps1 -List' to see available containers."
     }
-    if (($running -join "").Trim() -eq "true") {
-        Write-Host "Attaching to running container '$Target'..." -ForegroundColor Cyan
-        & $Podman attach $Target
-    } else {
-        Write-Host "Resuming persistent container '$Target'..." -ForegroundColor Cyan
-        & $Podman start -ai $Target
+    $tunnelProc = $null
+    if (-not $NoTunnel -and $Forwards.Count -gt 0) {
+        $sshConfig = Get-PodmanMachineSshConfig
+        $tunnelProc = Start-LlmTunnel -Forwards $Forwards -SshConfig $sshConfig
     }
-    exit $LASTEXITCODE
+    try {
+        if (($running -join "").Trim() -eq "true") {
+            Write-Host "Attaching to running container '$Target'..." -ForegroundColor Cyan
+            & $Podman attach $Target
+        } else {
+            Write-Host "Resuming persistent container '$Target'..." -ForegroundColor Cyan
+            & $Podman start -ai $Target
+        }
+        $code = $LASTEXITCODE
+    } finally {
+        Stop-LlmTunnel $tunnelProc
+    }
+    exit $code
 }
 
 Ensure-PodmanMachine
@@ -189,7 +319,8 @@ switch ($PSCmdlet.ParameterSetName) {
         exit $LASTEXITCODE
     }
     "Resume" {
-        Resume-SandboxContainer (Get-ContainerName $Resume)
+        $resumeForwards = Resolve-LlmForwards -PrimaryHost $LlamaSwapHost -PrimaryPort $LlamaSwapPort -ExtraSpecs $LlmForward
+        Resume-SandboxContainer (Get-ContainerName $Resume) $resumeForwards
     }
 }
 
@@ -220,7 +351,8 @@ if ($isInteractive) {
             if ($resumeChoice -match "^\d+$") {
                 $idx = [int]$resumeChoice - 1
                 if ($idx -ge 0 -and $idx -lt $existing.Count) {
-                    Resume-SandboxContainer $existing[$idx].FullName
+                    $resumeForwards = Resolve-LlmForwards -PrimaryHost $LlamaSwapHost -PrimaryPort $LlamaSwapPort -ExtraSpecs $LlmForward
+                    Resume-SandboxContainer $existing[$idx].FullName $resumeForwards
                 }
             }
             Write-Host "Invalid selection. Enter 1-$($existing.Count) or press Enter for a new session." -ForegroundColor Yellow
@@ -282,10 +414,28 @@ if ($Name) {
 }
 
 # Networking
+$llmForwards = Resolve-LlmForwards -PrimaryHost $LlamaSwapHost -PrimaryPort $LlamaSwapPort -ExtraSpecs $LlmForward
+$sshConfig = $null
+$useTunnel = $false
+
 if ($Offline) {
-    $podmanArgs += "--network=pasta:--splice-only,-T,$LlamaSwapPort"
-    $podmanArgs += @("-e", "UV_OFFLINE=1", "-e", "HF_HUB_OFFLINE=1")
-    $netSummary = "offline (NO internet; ONLY localhost:$LlamaSwapPort)"
+    if (-not $NoTunnel) {
+        $sshConfig = Get-PodmanMachineSshConfig
+        if ($sshConfig) { $useTunnel = $true }
+    }
+    $pastaPorts = ($llmForwards | ForEach-Object {
+        $useTunnel ? "-T,$($_.ContainerPort):$($_.VmPort)" : "-T,$($_.ContainerPort)"
+    }) -join ","
+    $podmanArgs += "--network=pasta:--splice-only,$pastaPorts"
+    $podmanArgs += @(
+        "-e", "UV_OFFLINE=1",
+        "-e", "HF_HUB_OFFLINE=1",
+        "-e", "LLAMA_SWAP_URL=http://127.0.0.1:$LlamaSwapPort"
+    )
+    $fwdList = ($llmForwards | ForEach-Object {
+        $useTunnel ? "localhost:$($_.ContainerPort)->$($_.TargetHost):$($_.TargetPort)" : "localhost:$($_.ContainerPort)"
+    }) -join ", "
+    $netSummary = $useTunnel ? "offline (NO internet; SSH tunnel: $fwdList)" : "offline (NO internet; ONLY $fwdList)"
 } else {
     $podmanArgs += "--network=host"
     $netSummary = "host (internet + localhost:$LlamaSwapPort)"
@@ -346,5 +496,14 @@ Write-Host "  Lifecycle:  $lifecycleSummary"
 Write-Host "  Cache/Auth: cache=$cacheSummary, auth.json=$authSummary"
 Write-Host ""
 
-& $Podman @podmanArgs
-exit $LASTEXITCODE
+$tunnelProc = $null
+if ($useTunnel) {
+    $tunnelProc = Start-LlmTunnel -Forwards $llmForwards -SshConfig $sshConfig
+}
+try {
+    & $Podman @podmanArgs
+    $runExitCode = $LASTEXITCODE
+} finally {
+    Stop-LlmTunnel $tunnelProc
+}
+exit $runExitCode

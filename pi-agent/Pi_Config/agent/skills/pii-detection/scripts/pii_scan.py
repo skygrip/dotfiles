@@ -89,7 +89,7 @@ def decode_bioes_spans(entities: list, text: str) -> list[dict]:
         end = int(e.get("end", start))
         score = float(e.get("score", 0.0))
 
-        if prefix in ("I", "E") and current and current["category"] == cat and start <= current["end"]:
+        if prefix in ("I", "E") and current and current["category"] == cat and current["start"] < start <= current["end"]:
             current["end"] = max(current["end"], end)
             current["scores"].append(score)
         else:
@@ -123,17 +123,54 @@ def decode_bioes_spans(entities: list, text: str) -> list[dict]:
     return results
 
 
-def line_snippet(line: str, col_start: int, col_end: int, max_len: int = 300) -> str:
-    """Return full line if <= max_len, else a centered snippet around the match."""
+def dedupe_window_spans(spans: list[dict]) -> tuple[list[dict], int]:
+    """Collapse exact and partial/nested overlapping spans of the same category (stride=128 dedup).
+
+    Keeps the longest span first (tie-breaking on highest score, then earliest start) so full
+    entities win over window-clipped fragments while adjacent non-overlapping spans remain intact.
+    """
+    if not spans:
+        return [], 0
+
+    ordered = sorted(
+        spans,
+        key=lambda m: (m["category"], -(m["end"] - m["start"]), -m["score"], m["start"]),
+    )
+    kept_by_cat: dict[str, list[dict]] = {}
+    total_dups = 0
+
+    for m in ordered:
+        cat = m["category"]
+        bucket = kept_by_cat.setdefault(cat, [])
+        overlapping = None
+        for existing in bucket:
+            if m["start"] < existing["end"] and existing["start"] < m["end"]:
+                overlapping = existing
+                break
+        if overlapping is not None:
+            overlapping["window_dups"] += 1
+            total_dups += 1
+        else:
+            kept = dict(m)
+            kept["window_dups"] = 0
+            bucket.append(kept)
+
+    result = [item for bucket in kept_by_cat.values() for item in bucket]
+    result.sort(key=lambda m: (m["start"], m["end"], m["category"]))
+    return result, total_dups
+
+
+def line_snippet(line: str, col_start: int, col_end: int, max_len: int = 300) -> tuple[str, int, bool]:
+    """Return (snippet, snippet_offset, truncated) for a line centered around [col_start, col_end)."""
     if len(line) <= max_len:
-        return line
+        return line, 0, False
     mid = (col_start + col_end) // 2
     s = max(0, mid - max_len // 2)
     e = min(len(line), s + max_len)
     s = max(0, e - max_len)
     prefix = "..." if s > 0 else ""
     suffix = "..." if e < len(line) else ""
-    return f"{prefix}{line[s:e]}{suffix}"
+    return f"{prefix}{line[s:e]}{suffix}", s, True
 
 
 def scan_text(
@@ -142,9 +179,9 @@ def scan_text(
     classifier,
     min_conf: float = 0.75,
     exclude_categories: set[str] | None = None,
-    context: int = 1,
+    context: int = 0,
 ) -> list[dict]:
-    """Run whole-document PII detection and return structured finding dicts."""
+    """Run whole-document PII detection and return structured finding dicts with exact offsets."""
     if not text.strip():
         return []
 
@@ -153,29 +190,54 @@ def scan_text(
     if not raw_entities:
         return []
 
+    # Filter before overlap dedup so low-confidence noise never shadows a valid finding
+    filtered = [
+        m for m in decode_bioes_spans(raw_entities, text)
+        if m["score"] >= min_conf and m["category"] not in excluded
+    ]
+    if not filtered:
+        return []
+
+    deduped, _ = dedupe_window_spans(filtered)
     raw_lines, line_offsets = split_lines_with_offsets(text)
     findings = []
 
-    for m in decode_bioes_spans(raw_entities, text):
-        if m["score"] < min_conf or m["category"] in excluded:
-            continue
-        start_line = bisect.bisect_right(line_offsets, m["start"])
-        end_line = bisect.bisect_right(line_offsets, max(m["start"], m["end"] - 1))
+    for m in deduped:
+        char_start = m["start"]
+        char_end = m["end"]
+        start_line = bisect.bisect_right(line_offsets, char_start)
+        end_line = bisect.bisect_right(line_offsets, max(char_start, char_end - 1))
         start_idx = min(len(raw_lines) - 1, max(0, start_line - 1))
         end_idx = min(len(raw_lines) - 1, max(0, end_line - 1))
 
-        line_text = raw_lines[start_idx]
-        col_start = max(0, m["start"] - line_offsets[start_idx])
-        col_end = min(len(line_text), max(col_start, m["end"] - line_offsets[start_idx]))
+        start_line_text = raw_lines[start_idx]
+        end_line_text = raw_lines[end_idx]
+        col_start = max(0, char_start - line_offsets[start_idx])
+        if start_idx == end_idx:
+            col_end = min(len(start_line_text), max(col_start, char_end - line_offsets[start_idx]))
+            snippet_col_end = col_end
+        else:
+            col_end = min(len(end_line_text), max(0, char_end - line_offsets[end_idx]))
+            snippet_col_end = len(start_line_text)
+
+        snippet, snippet_offset, truncated = line_snippet(start_line_text, col_start, snippet_col_end)
 
         item = {
             "file": source_label,
             "line_num": start_line,
             "end_line": end_line,
+            "col_start": col_start,
+            "col_end": col_end,
+            "char_start": char_start,
+            "char_end": char_end,
+            "line_len": len(start_line_text),
             "category": m["category"],
             "confidence": round(m["score"], 4),
             "text": m["text"],
-            "line_content": line_snippet(line_text, col_start, col_end),
+            "window_dups": m["window_dups"],
+            "line_content": snippet,
+            "snippet_offset": snippet_offset,
+            "line_content_truncated": truncated,
         }
         if context > 0:
             item["context_before"] = raw_lines[max(0, start_idx - context):start_idx]
@@ -185,7 +247,11 @@ def scan_text(
     return findings
 
 
-def iter_target_files(paths: list[str], max_file_bytes: int) -> tuple[list[Path], int, int]:
+def iter_target_files(
+    paths: list[str],
+    max_file_bytes: int,
+    manifest_records: list[dict] | None = None,
+) -> tuple[list[Path], int, int]:
     """Discover unique scannable text files. Returns (files, skipped_count, unreadable_count)."""
     discovered: list[Path] = []
     seen: set[Path] = set()
@@ -196,6 +262,8 @@ def iter_target_files(paths: list[str], max_file_bytes: int) -> tuple[list[Path]
         p = Path(raw)
         if not p.exists():
             print(f"[WARN] Path does not exist: {p}", file=sys.stderr)
+            if manifest_records is not None:
+                manifest_records.append({"file": str(p), "status": "unreadable", "reason": "not found", "findings": 0, "window_dups": 0})
             unreadable += 1
             continue
 
@@ -217,10 +285,14 @@ def iter_target_files(paths: list[str], max_file_bytes: int) -> tuple[list[Path]
                 reason = skip_reason(fp, max_file_bytes)
                 if reason:
                     print(f"[SKIP] {fp} ({reason})", file=sys.stderr)
+                    if manifest_records is not None:
+                        manifest_records.append({"file": str(fp), "status": "skipped", "reason": reason, "findings": 0, "window_dups": 0})
                     skipped += 1
                     continue
             except OSError as exc:
                 print(f"[WARN] Cannot read {fp}: {exc}", file=sys.stderr)
+                if manifest_records is not None:
+                    manifest_records.append({"file": str(fp), "status": "unreadable", "reason": str(exc), "findings": 0, "window_dups": 0})
                 unreadable += 1
                 continue
             discovered.append(fp)
@@ -277,10 +349,12 @@ def load_classifier(device_arg: str, max_tokens: int = 8192):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Contextual PII scanner powered by openai/privacy-filter (streams JSONL to stdout)"
+        description="Contextual PII scanner powered by openai/privacy-filter (streams JSONL to stdout or -o FILE)"
     )
     parser.add_argument("paths", nargs="+", help="File(s), directory(s), or '-' to read from stdin")
-    parser.add_argument("-C", "--context", type=int, default=1, help="Include N context lines before/after in JSONL (default: 1)")
+    parser.add_argument("-o", "--output", type=str, default=None, help="Write UTF-8 JSONL output to FILE instead of stdout (safe on PowerShell)")
+    parser.add_argument("--manifest", type=str, default=None, help="Write per-file coverage manifest JSONL (scanned/skipped/unreadable/finding counts)")
+    parser.add_argument("-C", "--context", type=int, default=0, help="Include N context lines before/after in JSONL (default: 0; use -C 1 for interactive triage)")
     parser.add_argument("--min-confidence", type=float, default=0.75, help="Minimum confidence 0.0-1.0 (default: 0.75)")
     parser.add_argument("--exclude-categories", type=str, default="", help="Comma-separated categories to ignore (e.g. PRIVATE_DATE)")
     parser.add_argument("--max-file-kb", type=int, default=400, help="Skip files larger than N KB (default: 400)")
@@ -292,6 +366,7 @@ def main():
     skipped_count = 0
     unreadable_count = 0
     stdin_text: str | None = None
+    manifest_records: list[dict] | None = [] if args.manifest else None
     targets: list[Path | None]
 
     # Fail fast before importing/loading PyTorch and 1.5B weights
@@ -302,8 +377,16 @@ def main():
             return
         targets = [None]
     else:
-        files, skipped_count, unreadable_count = iter_target_files(args.paths, args.max_file_kb * 1024)
+        files, skipped_count, unreadable_count = iter_target_files(
+            args.paths, args.max_file_kb * 1024, manifest_records=manifest_records
+        )
         if not files:
+            if args.manifest and manifest_records is not None:
+                mpath = Path(args.manifest)
+                mpath.parent.mkdir(parents=True, exist_ok=True)
+                with mpath.open("w", encoding="utf-8", newline="\n") as mf:
+                    for rec in manifest_records:
+                        mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
             print("[!] No scannable text files found.", file=sys.stderr)
             sys.exit(1)
         targets = files
@@ -319,10 +402,18 @@ def main():
         sys.exit(1)
 
     total_findings = 0
+    total_window_dups = 0
     flagged_files = 0
     scanned_files = 0
 
+    out_fh = None
     try:
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_fh = out_path.open("w", encoding="utf-8", newline="\n")
+        stream = out_fh if out_fh is not None else sys.stdout
+
         for target in targets:
             if target is None:
                 label, text = "<stdin>", stdin_text or ""
@@ -331,24 +422,54 @@ def main():
                     text = target.read_text(encoding="utf-8", errors="replace")
                 except OSError as exc:
                     print(f"[WARN] Cannot read {target}: {exc}", file=sys.stderr)
+                    if manifest_records is not None:
+                        manifest_records.append({"file": str(target), "status": "unreadable", "reason": str(exc), "findings": 0, "window_dups": 0})
                     unreadable_count += 1
                     continue
                 label = str(target)
 
             scanned_files += 1
             findings = scan_text(label, text, classifier, args.min_confidence, exclude_cats, args.context)
+            file_dups = sum(item.get("window_dups", 0) for item in findings)
+            total_window_dups += file_dups
+            if manifest_records is not None:
+                manifest_records.append({
+                    "file": label,
+                    "status": "scanned",
+                    "reason": "",
+                    "findings": len(findings),
+                    "window_dups": file_dups,
+                })
             if findings:
                 flagged_files += 1
                 total_findings += len(findings)
                 for item in findings:
-                    print(json.dumps(item, ensure_ascii=False), flush=True)
+                    stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+                stream.flush()
     except BrokenPipeError:
         # Allow clean truncation when piped into head/jq
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, sys.stdout.fileno())
         sys.exit(0)
+    finally:
+        if out_fh is not None:
+            out_fh.close()
 
-    extra = [s for s in (f"skipped: {skipped_count}" if skipped_count else "", f"unreadable: {unreadable_count}" if unreadable_count else "") if s]
+    if args.manifest and manifest_records is not None:
+        mpath = Path(args.manifest)
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        with mpath.open("w", encoding="utf-8", newline="\n") as mf:
+            for rec in manifest_records:
+                mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    extra = [
+        s for s in (
+            f"window_dups: {total_window_dups}" if total_window_dups else "",
+            f"skipped: {skipped_count}" if skipped_count else "",
+            f"unreadable: {unreadable_count}" if unreadable_count else "",
+        )
+        if s
+    ]
     extra_str = f" ({', '.join(extra)})" if extra else ""
     print(
         f"[*] Complete: {total_findings} findings across {flagged_files}/{scanned_files} files{extra_str}.",

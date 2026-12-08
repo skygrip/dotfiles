@@ -1,0 +1,4 @@
+# Ignore local corporate/proxy CA certificates; keep directory tracked for Containerfile COPY
+*
+!.gitkeep
+!.gitignore

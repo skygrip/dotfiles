@@ -26,6 +26,11 @@ Add-Content -LiteralPath $env:PI_TEST_LOG -Value (ConvertTo-Json -InputObject @(
 switch ($args[0]) {
     "machine" {
         if ($args[1] -eq "list") { ($env:PI_MOCK_MACHINE_RUNNING ?? "true") -split "`n"; exit 0 }
+        if ($args[1] -eq "inspect") {
+            $code = [int]($env:PI_MOCK_MACHINE_INSPECT_EXIT ?? 0)
+            if ($code -eq 0 -and $env:PI_MOCK_MACHINE_INSPECT_OUTPUT) { $env:PI_MOCK_MACHINE_INSPECT_OUTPUT }
+            exit $code
+        }
         exit [int]($env:PI_MOCK_MACHINE_START_EXIT ?? 0)
     }
     "image"   { exit [int]($env:PI_MOCK_IMAGE_EXISTS_EXIT ?? 0) }
@@ -48,13 +53,34 @@ switch ($args[0]) {
 '@
 Set-Content -LiteralPath (Join-Path $BinDir "podman.ps1") -Value $MockPodman -Encoding UTF8
 
+# Mock ssh.cmd shim: logs every invocation as JSON so Start-Process ssh tests work cleanly.
+$SshLogFile = Join-Path $TestRoot "ssh-calls.jsonl"
+$MockSshPs1 = @'
+Add-Content -LiteralPath $env:PI_TEST_SSH_LOG -Value (ConvertTo-Json -InputObject @($args) -Compress) -Encoding UTF8
+exit 0
+'@
+Set-Content -LiteralPath (Join-Path $BinDir "ssh-mock.ps1") -Value $MockSshPs1 -Encoding UTF8
+Set-Content -LiteralPath (Join-Path $BinDir "ssh.cmd") -Value "@echo off`r`npwsh -NoProfile -File `"%~dp0ssh-mock.ps1`" %*" -Encoding ASCII
+
 $script:Passed = 0
 $script:Failed = 0
 
 function Reset-MockState {
     if (Test-Path -LiteralPath $LogFile) { Remove-Item -LiteralPath $LogFile -Force }
+    if (Test-Path -LiteralPath $SshLogFile) { Remove-Item -LiteralPath $SshLogFile -Force }
     $env:PI_TEST_LOG = $LogFile
+    $env:PI_TEST_SSH_LOG = $SshLogFile
     Remove-Item Env:\PI_MOCK_* -ErrorAction SilentlyContinue
+}
+
+function Get-SshCalls {
+    if (-not (Test-Path -LiteralPath $SshLogFile)) { return ,@() }
+    $matched = @()
+    foreach ($line in (Get-Content -LiteralPath $SshLogFile -Encoding UTF8)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $matched += ,@(ConvertFrom-Json -InputObject $line)
+    }
+    return ,$matched
 }
 
 function Get-PodmanCalls([string]$Command) {
@@ -169,6 +195,7 @@ try {
         Assert-Contains $run "--network=pasta:--splice-only,-T,9090" "pasta offline network"
         Assert-ArgPair $run "-e" "UV_OFFLINE=1" "UV_OFFLINE"
         Assert-ArgPair $run "-e" "HF_HUB_OFFLINE=1" "HF_HUB_OFFLINE"
+        Assert-ArgPair $run "-e" "LLAMA_SWAP_URL=http://127.0.0.1:9090" "LLAMA_SWAP_URL"
         Assert-ArgPair $run "-v" "pi-cache:/home/pi/.cache:ro" "ro cache"
         Assert-ArgPair $run "-v" "${ws}:/workspace/ws-overlay:O" "overlay workspace"
         Assert-ArgPair $run "-w" "/workspace/ws-overlay" "workdir"
@@ -363,6 +390,51 @@ try {
     Test-Case "Throws clear error when image is missing" {
         $env:PI_MOCK_IMAGE_EXISTS_EXIT = "1"
         Invoke-Sandbox @{ Mode = "rw"; Workspace = $WorkDir } -ExpectError "not found"
+    }
+
+    Test-Case "-Offline with Podman machine SSH config opens reverse tunnel for local + remote -LlmForward ports" {
+        $env:PI_MOCK_MACHINE_INSPECT_OUTPUT = "C:\keys\machine|42678|user"
+        $res = Invoke-Sandbox @{
+            Mode          = "overlay"
+            Offline       = $true
+            LlamaSwapPort = 8080
+            LlmForward    = @("8081:192.168.1.50:8080", "11434")
+            Workspace     = $WorkDir
+        }
+        Assert-Equal $res.ExitCode 0 "ExitCode"
+
+        $run = Get-PodmanCall "run"
+        Assert-Contains $run "--network=pasta:--splice-only,-T,8080:18080,-T,8081:18081,-T,11434:21434" "pasta remapped tunnel ports"
+        Assert-ArgPair $run "-e" "LLAMA_SWAP_URL=http://127.0.0.1:8080" "LLAMA_SWAP_URL"
+        Assert-True ($res.Output -match "SSH tunnel:") "banner mentions SSH tunnel"
+
+        $sshCalls = Get-SshCalls
+        Assert-Equal $sshCalls.Count 1 "one ssh tunnel launched"
+        $sshArgs = $sshCalls[0]
+        Assert-ArgPair $sshArgs "-i" "C:\keys\machine" "ssh key"
+        Assert-ArgPair $sshArgs "-p" "42678" "ssh port"
+        Assert-ArgPair $sshArgs "-R" "127.0.0.1:18080:127.0.0.1:8080" "primary reverse forward"
+        Assert-ArgPair $sshArgs "-R" "127.0.0.1:18081:192.168.1.50:8080" "remote LAN reverse forward"
+        Assert-ArgPair $sshArgs "-R" "127.0.0.1:21434:127.0.0.1:11434" "shorthand port reverse forward"
+        Assert-Equal $sshArgs[-1] "user@127.0.0.1" "ssh target"
+    }
+
+    Test-Case "-Offline with -NoTunnel skips SSH tunnel even when Podman machine SSH config exists" {
+        $env:PI_MOCK_MACHINE_INSPECT_OUTPUT = "C:\keys\machine|42678|user"
+        $res = Invoke-Sandbox @{
+            Mode      = "ro"
+            Offline   = $true
+            NoTunnel  = $true
+            Workspace = $WorkDir
+        }
+        Assert-Equal $res.ExitCode 0 "ExitCode"
+        Assert-Contains (Get-PodmanCall "run") "--network=pasta:--splice-only,-T,8080" "direct pasta port without offset"
+        Assert-Equal (Get-SshCalls).Count 0 "no ssh tunnel launched"
+    }
+
+    Test-Case "Rejects invalid or duplicate -LlmForward specs" {
+        Invoke-Sandbox @{ Mode = "rw"; Offline = $true; LlmForward = @("bad-spec"); Workspace = $WorkDir } -ExpectError "Invalid -LlmForward"
+        Invoke-Sandbox @{ Mode = "rw"; Offline = $true; LlamaSwapPort = 8080; LlmForward = @("8080:192.168.1.50:8080"); Workspace = $WorkDir } -ExpectError "Duplicate container port"
     }
 
     Test-Case "Rejects a file path as -Workspace" {
