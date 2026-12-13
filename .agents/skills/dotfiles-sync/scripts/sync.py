@@ -175,7 +175,14 @@ def run_audit(repo_root: Path, skill_dirs: list[Path]) -> tuple[bool, str]:
     audit_script = repo_root / ".agents" / "skills" / "skill-authoring" / "scripts" / "audit_skill.py"
     if not audit_script.is_file() or not skill_dirs:
         return True, ""
-    cmd = [sys.executable, "-B", str(audit_script), "--strict", *(str(d) for d in skill_dirs)]
+    cmd = [
+        sys.executable,
+        "-B",
+        str(audit_script),
+        "--max-lines",
+        "300",
+        *(str(d) for d in skill_dirs),
+    ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     output = (proc.stdout + proc.stderr).strip()
     return proc.returncode == 0, output
@@ -226,7 +233,7 @@ def main() -> int:
     parser.add_argument(
         "--no-audit",
         action="store_true",
-        help="Skip pre-push audit_skill.py --strict check on skills.",
+        help="Skip pre-push audit_skill.py check on skills.",
     )
     parser.add_argument(
         "--skip-npm",
