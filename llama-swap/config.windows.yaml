@@ -1,0 +1,237 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mostlygeek/llama-swap/refs/heads/main/config-schema.json
+# ==============================================================================
+# PROFILE: NVIDIA RTX 5080 (Windows / CUDA + Basalt)
+# ==============================================================================
+host: "0.0.0.0"
+port: 8080
+globalTTL: 120
+includeAliasesInList: true
+healthCheckTimeout: 600
+captureBuffer: 20
+
+# ==============================================================================
+# MACROS & ENVIRONMENT ALIASES
+# ==============================================================================
+macros:
+  basalt-server: "${env.USERPROFILE}/Build/basalt/bin/basalt.exe serve --port ${PORT} --health-loading 503"
+  llama-server: "${env.USERPROFILE}/Build/llama.cpp-cuda/llama-server.exe --port ${PORT}"
+  gemma_template: "--chat-template-file ${env.USERPROFILE}/Build/dotfiles/llama-swap/templates/gemma4.jinja"
+
+  threads: 8
+  threads_batch: 16
+  batch: 2048
+  ubatch: 1024
+  fit: on
+  fit_target: 800
+  parallel_slots: 1
+
+  ctx: 131072
+  ctx_basalt: 262144
+  maxTokens: 32768
+  ctk: q8_0
+  ctv: q8_0
+  fa: on
+
+  hw_args: "-t ${threads} -tb ${threads_batch} -b ${batch} -ub ${ubatch} -fit ${fit} -fitt ${fit_target} -lm mmap+mlock -bs --no-mmproj-offload"
+  ocr_hw_args: "-t ${threads} -tb ${threads_batch} -b ${batch} -ub ${ubatch} -fit ${fit} -fitt ${fit_target} -lm mmap+mlock -bs --mmproj-offload"
+  kv_args: "--kv-unified --parallel ${parallel_slots} --cache-reuse 64"
+  default_args: "--ctx-size ${ctx} -n ${maxTokens} -ctk ${ctk} -ctv ${ctv} -fa ${fa} ${hw_args} ${kv_args} --jinja"
+
+# ==============================================================================
+# MODELS
+# ==============================================================================
+models:
+
+# --- DAILY DRIVER (FAST MOE) ---
+  qwen4-35b-a3b:
+    name: "Qwen 4 35B A3B (Basalt)"
+    description: "Qwen4-35B-A3B-NVFP4 running on Basalt"
+    checkEndpoint: /health
+    ttl: 300
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: true
+      context: ${ctx_basalt}
+    metadata:
+      reasoning: true
+      maxTokens: 32768
+      thinkingLevelMap:
+        off: "none"
+        minimal: null
+        low: "low"
+        medium: "medium"
+        high: "xhigh"
+    cmd: |
+      ${basalt-server}
+      --model "${env.USERPROFILE}/Build/Models/Qwen4-35B-A3B-NVFP4.basalt"
+      --max-context ${ctx_basalt}
+      --vram-reserve-mib 800
+      --ple-io ram
+      --vision dynamic
+      --kv int8
+      --reasoning-budget-tokens 32768
+      --alias qwen4-35b-a3b
+
+# --- FLAGSHIP / HEAVY (125B MOE) ---
+  qwen3.8-flash-next:
+    name: "Qwen 3.8 Flash Next 125B (Basalt)"
+    description: "Qwen3.8-Flash-Next IQ3_S running on Basalt"
+    checkEndpoint: /health
+    ttl: 300
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: true
+      context: ${ctx_basalt}
+    metadata:
+      reasoning: true
+      maxTokens: 32768
+      thinkingLevelMap:
+        off: "none"
+        minimal: null
+        low: "low"
+        medium: "medium"
+        high: "xhigh"
+    cmd: |
+      ${basalt-server}
+      --model "${env.USERPROFILE}/Build/Models/Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt"
+      --max-context ${ctx_basalt}
+      --vram-reserve-mib 800
+      --resident-experts
+      --resident-budget-gib 42
+      --vision dynamic
+      --kv int8
+      --reasoning-budget-tokens 32768
+      --alias qwen3.8-flash-next
+
+# --- AUDIO / LIGHTWEIGHT (100% VRAM) ---
+  gemma4-12b:
+    name: "Unsloth Gemma 4 12B"
+    description: "unsloth/gemma-4-12b-it-qat-GGUF:UD-Q4_K_XL"
+    capabilities:
+      in: ["text", "image", "audio"]
+      out: ["text"]
+      tools: true
+      context: ${ctx}
+    metadata:
+      reasoning: true
+      maxTokens: 16384
+      thinkingLevelMap:
+        off: "none"
+        minimal: null
+        low: null
+        medium: "medium"
+        high: null
+    cmd: |
+      ${llama-server}
+      ${default_args}
+      ${gemma_template}
+      -hf unsloth/gemma-4-12b-it-qat-GGUF:UD-Q4_K_XL
+      --spec-type draft-mtp
+      --spec-draft-p-min 0.75
+      --spec-draft-n-max 3
+
+# ==============================================================================
+# RESEARCH & ABLITERATED MODELS
+# ==============================================================================
+
+# --- QWEN 4 35B A3B ABLITERATED (PLACEHOLDER) ---
+#   qwen4-35b-a3b-abliterated:
+#     name: "Qwen 4 35B A3B abliterated (Basalt)"
+#     description: "Qwen4-35B-A3B abliterated running on Basalt"
+#     checkEndpoint: /health
+#     ttl: 300
+#     capabilities:
+#       in: ["text", "image"]
+#       out: ["text"]
+#       tools: true
+#       context: ${ctx_basalt}
+#     metadata:
+#       reasoning: true
+#       maxTokens: 32768
+#       thinkingLevelMap:
+#         off: "none"
+#         minimal: null
+#         low: "low"
+#         medium: "medium"
+#         high: "xhigh"
+#     cmd: |
+#       ${basalt-server}
+#       --model "${env.USERPROFILE}/Build/Models/Qwen4-35B-A3B-abliterated-NVFP4.basalt"
+#       --max-context ${ctx_basalt}
+#       --vram-reserve-mib 800
+#       --ple-io ram
+#       --vision dynamic
+#       --kv int8
+#       --reasoning-budget-tokens 32768
+#       --alias qwen4-35b-a3b-abliterated
+
+  qwen3.8-flash-next-abliterated:
+    name: "Qwen 3.8 Flash Next 125B abliterated (Basalt)"
+    description: "Qwen3.8-Flash-Next abliterated running on Basalt"
+    checkEndpoint: /health
+    ttl: 300
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: true
+      context: ${ctx_basalt}
+    metadata:
+      reasoning: true
+      maxTokens: 32768
+      thinkingLevelMap:
+        off: "none"
+        minimal: null
+        low: "low"
+        medium: "medium"
+        high: "xhigh"
+    cmd: |
+      ${basalt-server}
+      --model "${env.USERPROFILE}/Build/Models/Qwen3.8-FN-GSQ-RCO-abliterated-IQ3_S.basalt"
+      --max-context ${ctx_basalt}
+      --vram-reserve-mib 800
+      --resident-experts
+      --resident-budget-gib 42
+      --vision dynamic
+      --kv int8
+      --reasoning-budget-tokens 32768
+      --alias qwen3.8-flash-next-abliterated
+
+# ==============================================================================
+# OCR & DOCUMENT PARSING MODELS
+# ==============================================================================
+
+  lightonocr3_4b:
+    name: "LightOnOCR 3 4B"
+    description: "prithivMLmods/LightOnOCR-3-4B-GGUF:Q8_0"
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: false
+      context: 65536
+    metadata:
+      reasoning: false
+      maxTokens: 12288
+    cmd: |
+      ${llama-server}
+      --ctx-size 65536 -n 12288 -ctk ${ctk} -ctv ${ctv} -fa ${fa} ${ocr_hw_args} --kv-unified --parallel 4 --cache-reuse 64 --jinja
+      --reasoning off
+      -hf prithivMLmods/LightOnOCR-3-4B-GGUF:Q8_0
+
+  lightonocr3_08b:
+    name: "LightOnOCR 3 0.8B"
+    description: "prithivMLmods/LightOnOCR-3-0.8B-GGUF:Q8_0"
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: false
+      context: 65536
+    metadata:
+      reasoning: false
+      maxTokens: 12288
+    cmd: |
+      ${llama-server}
+      --ctx-size 65536 -n 12288 -ctk ${ctk} -ctv ${ctv} -fa ${fa} ${ocr_hw_args} --kv-unified --parallel 4 --cache-reuse 64 --jinja
+      --reasoning off
+      -hf prithivMLmods/LightOnOCR-3-0.8B-GGUF:Q8_0

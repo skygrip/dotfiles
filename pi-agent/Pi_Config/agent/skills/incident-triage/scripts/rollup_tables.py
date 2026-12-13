@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Generic deterministic evidence tables and rollup.json.
+"""Generic deterministic Stage 2 evidence tables, report registers, and rollup.json.
 
-Computes reproducible counts, bulk responses, plaintext + decoded target inventories
-(from ledger `decoded` fields and vaulted text artefacts in vault.sqlite), artefact
-summaries, and optional case-specific `--pattern NAME=REGEX` CSVs.
+Single-pass builder producing reproducible CSV registers under ./.scratch/ir/tables/:
+  targets.csv, bulk_pulls.csv, vault_artefacts.csv, slice_index.csv,
+  written_paths.csv, read_paths.csv, accounts_touched.csv (+ optional --pattern CSVs),
+  and ./.scratch/ir/rollup.json.
 """
 import argparse
 import collections
 import csv
+import glob
 import json
 import os
 import re
@@ -21,6 +23,25 @@ DEFAULT_FQDN_RE = re.compile(
     re.I,
 )
 HOST_PORT_RE = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3}|[a-z0-9.-]+\.[a-z]{2,})(?::|\s+(?:-p|port)\s+)(\d{1,5})\b", re.I)
+WRITE_RE = re.compile(r"(?:tee(?:\s+-a)?|>>?)\s+(/[^\s'\"`;|&)]+)")
+FILE_PARAM_RE = re.compile(r"[?&](?:file|savefile|path|target)=([^&\"'\s]+)", re.I)
+ABS_PATH_RE = re.compile(r"(/[A-Za-z0-9_@.\-/]{4,200})")
+READ_CMD_RE = re.compile(r"\b(?:cat|head|tail|less|more|od|strings|grep|awk|sed|base64|xxd)\b")
+USER_RE = re.compile(r"(?:/home/|/users/[^/]+/|ssh\s+(?:-\S+\s+)*|\b-U\s+|\buser=)([A-Za-z][A-Za-z0-9_.-]{1,24})\b")
+SKIP_USERS = {"www", "loc", "etc", "usr", "var", "tmp", "users", "home", "cgi", "bin", "root", "lib", "opt"}
+
+
+def agg_paths(hits: dict[str, list[tuple]]) -> list[list]:
+    out = []
+    for p, evs in sorted(hits.items(), key=lambda kv: -len(kv[1])):
+        evs.sort(key=lambda e: e[0])
+        kinds = sorted({e[2] for e in evs})
+        sizes = [e[4] for e in evs if isinstance(e[4], int)]
+        out.append([
+            p, len(evs), evs[0][0], evs[0][1], evs[-1][0], evs[-1][1],
+            ";".join(kinds), min(sizes) if sizes else "", max(sizes) if sizes else "",
+        ])
+    return out
 
 
 def day_of(ts: str) -> str:
@@ -65,6 +86,7 @@ def main():
     ap.add_argument("--domain-regex", default=None)
     ap.add_argument("--bulk-threshold", type=int, default=20000)
     ap.add_argument("--pattern", action="append", default=[], help="Case-specific table: NAME=REGEX (repeatable)")
+    ap.add_argument("--sink", action="append", default=[], help="Scope written/read/accounts registers to active rows matching SUBSTR (repeatable)")
     ap.add_argument("--wrapper-field", default="is_wrapper", help="Boolean dedup/wrapper field name to exclude (default: is_wrapper)")
     a = ap.parse_args()
 
@@ -77,9 +99,12 @@ def main():
     by_kind, bytes_kind, by_actor = collections.Counter(), collections.Counter(), collections.Counter()
     by_day = collections.defaultdict(collections.Counter)
     tgt, pat_hits, decoded_sources = {}, {name: [] for name, _ in patterns}, 0
+    path_hits_w: dict[str, list[tuple]] = collections.defaultdict(list)
+    path_hits_r: dict[str, list[tuple]] = collections.defaultdict(list)
+    accounts: dict[str, list[tuple]] = collections.defaultdict(list)
 
     for r in recs:
-        k, b, ts, rid = r.get("kind") or "unknown", r.get("bytes") or 0, r.get("ts", ""), r["id"]
+        k, b, ts, rid, st = r.get("kind") or "unknown", r.get("bytes") or 0, r.get("ts", ""), r["id"], r.get("status")
         by_kind[k] += 1; bytes_kind[k] += b; by_day[day_of(ts)][k] += 1
         if r.get("actor"):
             by_actor[r["actor"]] += 1
@@ -98,6 +123,21 @@ def main():
                 touch(tgt, "host", h.lower(), ts, rid, True)
         full = hay + ("\n" + dec_s if dec_s else "")
         attach_ports(tgt, full)
+        if not a.sink or any(s in full for s in a.sink):
+            for m in FILE_PARAM_RE.finditer(full):
+                val = unq(m.group(1))
+                if val.startswith("/"):
+                    path_hits_w[val].append((rid, ts, "param-file", st, b))
+            for m in WRITE_RE.finditer(full):
+                path_hits_w[m.group(1)].append((rid, ts, "shell-redirect", st, b))
+            if READ_CMD_RE.search(full):
+                for p in ABS_PATH_RE.findall(full):
+                    if len(p) > 5 and not p.startswith(("/proc/self", "/dev/null")):
+                        path_hits_r[p].append((rid, ts, "read-cmd", st, b))
+            for m in USER_RE.finditer(full):
+                tok = m.group(1)
+                if tok.lower() not in SKIP_USERS:
+                    accounts[tok].append((rid, ts))
         for name, rx in patterns:
             hm = rx.search(full)
             if hm:
@@ -134,6 +174,50 @@ def main():
             w.writerows(sorted(rows, key=lambda x: -x[3]))
 
     artefacts = load_vault_meta(a.vault)
+    # Report registers: written_paths, read_paths, accounts_touched, vault_artefacts, slice_index
+    with open(os.path.join(a.out, "written_paths.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh); w.writerow(["path", "mentions", "first_id", "first_ts", "last_id", "last_ts", "mechanisms", "min_bytes", "max_bytes"])
+        w.writerows(agg_paths(path_hits_w))
+    with open(os.path.join(a.out, "read_paths.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh); w.writerow(["path", "mentions", "first_id", "first_ts", "last_id", "last_ts", "mechanisms", "min_bytes", "max_bytes"])
+        w.writerows(agg_paths(path_hits_r))
+    with open(os.path.join(a.out, "accounts_touched.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh); w.writerow(["principal", "mentions", "first_id", "first_ts", "last_id", "last_ts"])
+        w.writerows([[k, len(v), v[0][0], v[0][1], v[-1][0], v[-1][1]] for k, v in sorted(accounts.items(), key=lambda kv: -len(kv[1]))])
+    with open(os.path.join(a.out, "vault_artefacts.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh); w.writerow(["name", "sha256_16", "bytes", "kind", "first_record", "record_count", "records"])
+        for m in sorted(artefacts, key=lambda x: x["name"]):
+            ids = m.get("records") or []
+            w.writerow([m["name"], m["sha256"][:16], m["bytes"], m["kind"], ids[0] if ids else "", len(ids), ";".join(ids[:12])])
+
+    ir_dir = os.path.dirname(os.path.abspath(a.ledger))
+    slice_rows = []
+    for mf in sorted(glob.glob(os.path.join(ir_dir, "chunks*", "manifest.json"))):
+        cdir_name = os.path.basename(os.path.dirname(mf))
+        m_data = json.load(open(mf, encoding="utf-8"))
+        for c in (m_data["chunks"] if isinstance(m_data, dict) else m_data):
+            sid = c["id"]
+            f_abs = os.path.join(ir_dir, "findings", f"chunk_{sid}.md")
+            v_abs = os.path.join(ir_dir, "verify", f"chunk_{sid}.json")
+            tally = ""
+            if os.path.exists(v_abs):
+                try:
+                    t = collections.Counter(v_.get("status", "?") for v_ in json.load(open(v_abs, encoding="utf-8")).get("verdicts", []))
+                    tally = " ".join(f"{k}={n}" for k, n in sorted(t.items()))
+                except Exception:
+                    tally = "INVALID_JSON"
+            slice_rows.append([
+                sid, f"./.scratch/ir/findings/chunk_{sid}.md" if os.path.exists(f_abs) else "MISSING",
+                f"./.scratch/ir/{cdir_name}/{c.get('file', f'chunk_{sid}.jsonl')}",
+                c["first_id"], c["last_id"], c.get("first_ts", ""), c.get("last_ts", ""),
+                c.get("record_count", 0), os.path.getsize(f_abs) if os.path.exists(f_abs) else 0,
+                tally, "present" if os.path.exists(v_abs) else "MISSING",
+            ])
+    with open(os.path.join(a.out, "slice_index.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["slice", "findings_file", "chunk_file", "first_id", "last_id", "first_ts", "last_ts", "records", "findings_bytes", "verify_tally", "verdict_file"])
+        w.writerows(slice_rows)
+
     encoded_only = sorted(v for (_, v), e in tgt.items() if e["n"] == 0 and e["dec"])
     rollup = {
         "records_analysed": len(recs), "wrappers_excluded": wrappers,
@@ -146,7 +230,11 @@ def main():
         "distinct_hosts": sum(1 for tk, _ in tgt if tk == "host"),
         "decoded_sources": decoded_sources,
         "encoded_only_targets": encoded_only,
-        "counts": {"bulk_pulls": len(big), "artefacts": len(artefacts), **{k: len(v) for k, v in pat_hits.items()}},
+        "counts": {
+            "bulk_pulls": len(big), "artefacts": len(artefacts), "slices": len(slice_rows),
+            "written_paths": len(path_hits_w), "read_paths": len(path_hits_r), "accounts_touched": len(accounts),
+            **{k: len(v) for k, v in pat_hits.items()},
+        },
     }
     with open(a.rollup, "w", encoding="utf-8") as fh:
         json.dump(rollup, fh, indent=2)

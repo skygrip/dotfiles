@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""[Stage 0] Collapse high-volume repeated shapes in ledger.sqlite into kept first/last + byte-size outlier representatives.
+"""[Stage 0] Fold high-volume repeated shapes in ledger.sqlite into first/last + size-outlier representatives.
 
-Marks folded rows is_wrapper=1 (nothing is deleted) and records stats in tables/noise_manifest.json.
+Marks folded rows is_wrapper=1 and logs stats in tables/noise_manifest.json.
 
 Flags:
-  --dry-run          : Preview counts without modifying ledger.sqlite.
+  --dry-run          : Preview without modifying ledger.sqlite.
   --min-group N      : Only fold groups with >= N rows (default: 10).
-  --only-tier TIER   : Restrict folding to rows where r['tier'] == TIER.
+  --only-tier TIER   : Restrict folding to r['tier'] == TIER.
   --never-fold-regex : Protect matching payloads from folding.
 
 Usage: python3 ./.scratch/ir/helpers/fold_ledger.py [--dry-run] [--min-group N] [--only-tier TIER]

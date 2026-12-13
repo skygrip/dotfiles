@@ -12,20 +12,47 @@ Usage: python3 ./.scratch/ir/helpers/reassemble_writes.py <target_path> [--to-va
 """
 import argparse
 import base64
+import binascii
 import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+import urllib.parse
 import zlib
 
-try:
-    from decode_blobs import decode_text, unq
-except ImportError:
-    sys.exit("FAIL: copy decode_blobs.py alongside reassemble_writes.py in ./.scratch/ir/helpers/")
-
 B64_CHUNK_RE = re.compile(r"['\"]([A-Za-z0-9+/=_-]{16,})['\"]")
+B64_TOK_RE = re.compile(r"[A-Za-z0-9+/_-]{24,}={0,2}")
+HEX_TOK_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){24,}\b")
+
+
+def unq(s: str, rounds: int = 4) -> str:
+    for _ in range(rounds):
+        t = urllib.parse.unquote(s or "")
+        if t == s:
+            break
+        s = t
+    return s
+
+
+def decode_chunks_in_line(text: str) -> list[bytes]:
+    out = []
+    for tok in B64_TOK_RE.findall(text) + HEX_TOK_RE.findall(text):
+        for fn in (lambda t: base64.b64decode(t.replace("-", "+").replace("_", "/") + "=" * (-len(t) % 4), validate=False), binascii.unhexlify):
+            try:
+                raw = fn(tok)
+                if raw:
+                    try:
+                        raw = zlib.decompress(raw, 47)
+                    except zlib.error:
+                        pass
+                    if sum(32 <= c < 127 or c in (9, 10, 13) for c in raw) / len(raw) > 0.80:
+                        out.append(raw)
+                        break
+            except Exception:
+                continue
+    return out
 
 
 def rid_num(rid: str) -> int:
@@ -58,7 +85,7 @@ def main():
             continue
         for tok in B64_CHUNK_RE.findall(hay):
             raw_b64_parts.append((r["id"], tok))
-        for _, data in decode_text(hay):
+        for data in decode_chunks_in_line(hay):
             decoded_parts.append((r["id"], data))
 
     joined, rids = b"", []

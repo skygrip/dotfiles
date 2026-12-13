@@ -2,17 +2,22 @@
 """Offline, data-only evidence reader, SQLite ledger/vault CLI, and citation verifier.
 
 No network, never executes evidence, read-only on raw logs.
-Subcommands: import-ledger | orientation | rec | slice | grep | sql | vault | verify | stats | digest | leads | audit-disk
+Subcommands: import-ledger | orientation | rec | slice | grep | decode | sql | vault | verify | assemble | stats | digest | leads | audit-disk
 """
 import argparse
 import ast
+import base64
+import binascii
 import collections
+import csv
+import glob
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import sys
+import zlib
 
 from _common import (
     COMPRESSED_EXTS,
@@ -28,6 +33,7 @@ from _common import (
     ledger_existing_ids,
     open_ledger_db,
     open_text_auto,
+    printable_ratio,
     record_text,
     resolve_root,
     rid_num,
@@ -44,6 +50,148 @@ SAFE_ARTEFACT_SUFFIXES = (
     ".quarantine.png", ".quarantine.jpg", ".quarantine.jpeg",
     ".quarantine.gif", ".quarantine.webp", ".quarantine.bmp",
 )
+SECRET_ASSIGN_RE = re.compile(
+    r"(\b(?:password|passwd|pwd|bindpw|cpassword|sudopw|pw_b64|secret|api_?key|token)\s*[=:]\s*[\"']?)([^\"'\s|,;)\r\n]{6,})",
+    re.I,
+)
+SECRET_PLACEHOLDER_RE = re.compile(r"^(?:[<\[(`…]|secret-|withheld|redacted|masked|placeholder|dummy|xxx)", re.I)
+HEX32_SECRET_RE = re.compile(r"\b[0-9a-fA-F]{32}\b")
+B64_CRED_RE = re.compile(r"\b(?:pw_b64|password|passwd|bindpw|sudopw|token)\s*[=:]\s*[\"']?([A-Za-z0-9+/]{16,}={0,2})", re.I)
+SECRET_ALLOW = ("secret-withheld", "secret-b64-withheld", "withheld", "sha256", "sha ", "[secret")
+VAULT_NAME_RE = re.compile(r"\b(?:c\d{2,3}|gap\d*|w\d+)_(?:[A-Za-z0-9]+[_.]|__)[A-Za-z0-9_](?:[A-Za-z0-9_.]{0,57}[A-Za-z0-9_])?")
+VAULT_CORRECTIVE = (
+    "invent", "does not exist", "do not cite", "not in the vault", "absent", "no such artefact",
+    "not citable", "non-existent", "correct holder", "naming", "collision", "renamed", "fabricated", "→",
+)
+B64_CAND_RE = re.compile(r"(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{32,}={0,2})(?![A-Za-z0-9+/_-])")
+HEX48_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){24,}\b")
+PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+ENC_VERB_RE = re.compile(r"\b(?:base64\s+-d|fromhex|encodedcommand|xxd\s+-r|b64decode)\b", re.I)
+PATH_SEG_RE = re.compile(r"/[a-z][a-z0-9._-]{2,}/")
+STRUCT_RE = re.compile(rb"[\s/:;=.,|&<>(){}\[\]\"'-]")
+
+
+def has_encoded_blob(text: str) -> bool:
+    """High-precision check for un-decoded base64/hex payloads (ignores plain URL paths)."""
+    if HEX48_RE.search(text) or ENC_VERB_RE.search(text):
+        return True
+    for m in B64_CAND_RE.finditer(text):
+        tok = m.group(1)
+        if PATH_SEG_RE.search(tok) or tok.startswith("/") or "--" in tok:
+            continue
+        if any(c.isupper() for c in tok) and any(c.islower() for c in tok) and any(c.isdigit() for c in tok):
+            return True
+    return False
+
+
+def decode_blobs_in_text(text: str, cap: int = 2_000_000) -> list[tuple[str, bytes]]:
+    """Decode standard base64, URL-safe base64, PowerShell UTF-16LE base64, hex, and gzip/zlib blobs."""
+    seen, out = set(), []
+    for tok in [m.group(1) for m in B64_CAND_RE.finditer(text)] + HEX48_RE.findall(text):
+        if tok in seen or PATH_SEG_RE.search(tok) or tok.startswith("/"):
+            continue
+        seen.add(tok)
+        for label, fn in (
+            ("b64", lambda t: base64.b64decode(t.replace("-", "+").replace("_", "/") + "=" * (-len(t) % 4), validate=False)),
+            ("hex", binascii.unhexlify),
+        ):
+            if label == "b64" and PURE_HEX_RE.match(tok):
+                continue
+            try:
+                raw = fn(tok)
+            except Exception:
+                continue
+            if not raw:
+                continue
+            try:
+                inner = zlib.decompressobj(47).decompress(raw)[:cap]
+                if inner and printable_ratio(inner) > 0.80:
+                    out.append((f"{label}+zlib", inner))
+                    break
+            except Exception:
+                pass
+            if label == "b64" and len(raw) >= 16 and len(raw) % 2 == 0 and raw[1::2].count(0) > len(raw) * 0.35:
+                try:
+                    u16 = raw.decode("utf-16le").encode("utf-8")
+                    if printable_ratio(u16) > 0.85:
+                        out.append(("b64+utf16le", u16))
+                        break
+                except Exception:
+                    pass
+            if label == "b64" and len(tok) < 48:
+                if printable_ratio(raw) >= 0.92 and STRUCT_RE.search(raw):
+                    out.append((label, raw))
+                    break
+            elif printable_ratio(raw) > 0.85:
+                out.append((label, raw))
+                break
+    return out
+
+
+def find_secret_leaks(text: str) -> list[tuple[str, str]]:
+    """Return deduplicated list of (kind, snippet) for cleartext secrets/hashes/b64 creds in report text."""
+    bad = []
+    for m in SECRET_ASSIGN_RE.finditer(text):
+        val = m.group(2)
+        if SECRET_PLACEHOLDER_RE.search(val) or not re.fullmatch(r"[A-Za-z0-9+/=_.,!@#$%^&*?:~-]{6,}", val):
+            continue
+        ctx = text[max(0, m.start() - 120) : m.end() + 80].lower()
+        if any(w in ctx for w in SECRET_ALLOW):
+            continue
+        bad.append(("credential-assignment", m.group(1).strip() + "<redacted>"))
+    for m in HEX32_SECRET_RE.finditer(text):
+        tok = m.group(0)
+        if len(set(tok.lower())) <= 2:
+            continue
+        ctx = text[max(0, m.start() - 240) : m.end() + 240].lower()
+        if any(w in ctx for w in ("sha", "hash", "ntlm", "withheld", "literal", "hex", "uuid", "guid", "commit")):
+            continue
+        if '"get ' in ctx or '"post ' in ctx:
+            continue
+        bad.append(("32-hex-literal", tok))
+    for m in B64_CRED_RE.finditer(text):
+        val = m.group(1)
+        ctx = text[max(0, m.start() - 120) : m.end() + 80].lower()
+        if SECRET_PLACEHOLDER_RE.search(val) or any(w in ctx for w in SECRET_ALLOW):
+            continue
+        bad.append(("base64-credential-token", val[:24] + "..."))
+    seen, uniq = set(), []
+    for item in bad:
+        if item not in seen:
+            seen.add(item)
+            uniq.append(item)
+    return uniq
+
+
+def find_bad_vault_names(text: str, vault_path: str, ir_dir: str, pattern: str | None = None) -> list[str]:
+    """Return sorted list of slice-prefixed vault artefact names cited as real but absent from vault.sqlite."""
+    names: set[str] = set()
+    if vault_path and os.path.exists(vault_path):
+        conn = open_vault(vault_path)
+        try:
+            names |= {r[0] for r in conn.execute("SELECT name FROM artefacts")}
+        finally:
+            conn.close()
+    vcsv = os.path.join(ir_dir, "tables", "vault_artefacts.csv")
+    if os.path.exists(vcsv):
+        with open(vcsv, encoding="utf-8", errors="replace") as fh:
+            names |= {r["name"] for r in csv.DictReader(fh) if r.get("name")}
+    qdir = os.path.join(ir_dir, "queries")
+    qfiles = glob.glob(os.path.join(qdir, "*")) if os.path.isdir(qdir) else []
+    qstems = {os.path.basename(p).rsplit(".", 1)[0] for p in qfiles}
+    qtext = "\n".join(open(p, encoding="utf-8", errors="replace").read() for p in qfiles if os.path.isfile(p))
+    rx = re.compile(pattern) if pattern else VAULT_NAME_RE
+    bad = set()
+    for m in rx.finditer(text):
+        tok = m.group(0).rstrip(".,;")
+        stem = tok.split(".")[0]
+        if tok in names or stem in names or tok in qstems or stem in qstems or tok in qtext or stem in qtext:
+            continue
+        ctx = text[max(0, m.start() - 200) : min(len(text), m.end() + 200)].lower()
+        if any(k in ctx for k in VAULT_CORRECTIVE):
+            continue
+        bad.add(tok)
+    return sorted(bad)
 
 
 def open_vault(vault_path: str) -> sqlite3.Connection:
@@ -120,8 +268,8 @@ def raw_lines_batch(root: str, records: list[dict]) -> dict[str, str]:
     return res
 
 
-def vault_store(vault_path: str, data: bytes, name: str, recs: list[str], note: str = "") -> tuple[str, int, str, str, bool]:
-    """Store artefact in vault.sqlite (content TEXT for text, blob BLOB for binaries/images; deduped by sha256)."""
+def vault_store(vault_path: str, data: bytes, name: str, recs: list[str], note: str = "") -> tuple[str, int, str, str, bool, str, bool]:
+    """Store artefact in vault.sqlite (deduped by sha256; auto-suffixes colliding names for distinct payloads)."""
     sha = hashlib.sha256(data).hexdigest()
     kind, ext = classify_payload(data)
     clean_name = (name or note or "blob").strip().strip("'\"`")
@@ -129,23 +277,34 @@ def vault_store(vault_path: str, data: bytes, name: str, recs: list[str], note: 
     blob = None if kind == "text" else data
     conn = open_vault(vault_path)
     try:
-        cur = conn.execute("SELECT records_json FROM artefacts WHERE sha256 = ?", (sha,)).fetchone()
+        cur = conn.execute("SELECT name, records_json FROM artefacts WHERE sha256 = ?", (sha,)).fetchone()
         if cur:
-            merged = sorted(set(json.loads(cur[0])) | set(recs), key=rid_num)
+            merged = sorted(set(json.loads(cur[1])) | set(recs), key=rid_num)
             conn.execute("UPDATE artefacts SET records_json = ? WHERE sha256 = ?", (json.dumps(merged), sha))
             conn.commit()
-            return sha, len(data), kind, ext, False
+            return sha, len(data), kind, ext, False, cur[0], False
+        collided = conn.execute("SELECT 1 FROM artefacts WHERE name = ?", (clean_name,)).fetchone() is not None
+        final_name = clean_name
+        if collided:
+            stem, dot_ext = os.path.splitext(clean_name)
+            final_name = f"{stem}__{sha[:8]}{dot_ext}"
         conn.execute(
             "INSERT INTO artefacts (sha256, name, kind, ext, bytes, records_json, note, content, blob) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (sha, clean_name, kind, ext, len(data), json.dumps(sorted(set(recs), key=rid_num)), note or f"vaulted {clean_name}", content, blob),
+            (sha, final_name, kind, ext, len(data), json.dumps(sorted(set(recs), key=rid_num)), note or f"vaulted {final_name}", content, blob),
         )
         conn.commit()
-        return sha, len(data), kind, ext, True
+        return sha, len(data), kind, ext, True, final_name, collided
     finally:
         conn.close()
 
 
-def show(root: str, r: dict, raw: str | None = None):
+def _trunc(s: str, limit: int, hint: str = "pass --limit 0") -> str:
+    if limit and len(s) > limit:
+        return s[:limit] + f"\n    [truncated: showed {limit}/{len(s)} chars; {hint}]"
+    return s
+
+
+def show(root: str, r: dict, raw: str | None = None, limit: int = 16000):
     hdr = [r["id"], str(r.get("ts", "")), str(r.get("kind", ""))]
     if r.get("status") is not None or r.get("bytes") is not None:
         hdr.append(f"{r.get('status')}/{r.get('bytes')}B")
@@ -157,10 +316,10 @@ def show(root: str, r: dict, raw: str | None = None):
         v = r.get(k)
         if v:
             s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-            print(f"    {k}: {s[:4000]}")
+            print(f"    {k}: {_trunc(s, limit)}")
     if raw is not None:
         loc = f"{r.get('log')}:{r['ln']}-{r['ln_end']}" if r.get("ln_end") else (f"{r.get('log')}:{r['ln']}" if r.get("ln") else str(r.get("log")))
-        print(f"    raw[{loc}]: {raw[:4000]}")
+        print(f"    raw[{loc}]: {_trunc(raw, limit)}")
         if r.get("log"):
             fp = path_of(root, r)
             span = f":{r['ln']}-{r['ln_end']}" if (r.get("ln") and r.get("ln_end")) else (f":{r['ln']}" if r.get("ln") else "")
@@ -199,8 +358,8 @@ def find_vault_row(conn: sqlite3.Connection, key: str):
     return hits[0]
 
 
-def _helper_summary(path: str) -> str:
-    """Safely extract module docstring via AST (up to 1200 chars, never imports/executes)."""
+def _helper_summary(path: str, limit: int = 600) -> str:
+    """Safely extract module docstring via AST (capped to keep orientation under 32 KB, never imports/executes)."""
     try:
         if os.path.getsize(path) > 262144:
             return ""
@@ -208,15 +367,27 @@ def _helper_summary(path: str) -> str:
         doc = (ast.get_docstring(tree) or "").strip()
         if not doc:
             return ""
-        return doc[:1200] + ("..." if len(doc) > 1200 else "")
+        return doc[:limit] + ("..." if len(doc) > limit else "")
     except Exception:
         return ""
 
 
-def print_workspace_env(ir_dir: str, ledger_path: str, vault_path: str, facts_path: str = DEFAULT_FACTS):
-    """Print live workspace schemas, raw_json keys, vault summary, helpers/queries/tables, facts, and CLI reference."""
-    print("## Live Workspace Orientation")
+def _format_dir_files(subname: str, sfiles: list[str]) -> str:
+    """List files cleanly; collapse >20 sequential chunk_* files into a first..last range while keeping non-chunk files."""
+    if subname in ("chunks", "findings", "verify") and len(sfiles) > 20:
+        chunk_fs = [f for f in sfiles if f.startswith("chunk_")]
+        other_fs = [f for f in sfiles if not f.startswith("chunk_")]
+        parts = []
+        if chunk_fs:
+            parts.append(f"`{chunk_fs[0]}` .. `{chunk_fs[-1]}` ({len(chunk_fs)} slices)")
+        parts.extend(f"`{f}`" for f in other_fs)
+        return ", ".join(parts)
+    return ", ".join(f"`{f}`" for f in sfiles)
 
+
+def print_workspace_env(ir_dir: str, ledger_path: str, vault_path: str, facts_path: str = DEFAULT_FACTS, max_bytes: int = 28000):
+    """Print live workspace schemas, vault summary, helpers/files, facts, and CLI reference within one global byte budget."""
+    header: list[str] = ["## Live Workspace Orientation"]
     if os.path.exists(ledger_path):
         conn = open_ledger_db(ledger_path)
         try:
@@ -232,18 +403,18 @@ def print_workspace_env(ir_dir: str, ledger_path: str, vault_path: str, facts_pa
             json_keys = sorted({k for (rj,) in sample_rows for k in jloads(rj).keys()})
         finally:
             conn.close()
-        print(f"\n### Ledger (`{ledger_path}`)")
-        print(f"- rows: {ecnt} total ({active_cnt or 0} non-wrapper, {ecnt - (active_cnt or 0)} wrapper)")
+        header.append(f"\n### Ledger (`{ledger_path}`)")
+        header.append(f"- rows: {ecnt} total ({active_cnt or 0} non-wrapper, {ecnt - (active_cnt or 0)} wrapper)")
         if ecnt:
-            print(f"- range: {min_id}..{max_id}  ({min_ts} .. {max_ts})")
-            print(f"- kinds: {kinds}")
+            header.append(f"- range: {min_id}..{max_id}  ({min_ts} .. {max_ts})")
+            header.append(f"- kinds: {kinds}")
         if cols:
-            print(f"- `events` columns: {', '.join(cols)}")
+            header.append(f"- `events` columns: {', '.join(cols)}")
         if json_keys:
             extra_keys = [k for k in json_keys if k not in set(cols)]
             if extra_keys:
                 ex = next((k for k in ("url", "cmd", "action", "decoded", "ua", "method") if k in extra_keys), extra_keys[0])
-                print(f"- `raw_json` extra keys (NOT SQL columns — query via `json_extract(raw_json, '$.{ex}')`): {', '.join(extra_keys)}")
+                header.append(f"- `raw_json` extra keys (NOT SQL columns — query via `json_extract(raw_json, '$.{ex}')`): {', '.join(extra_keys)}")
 
     if vault_path and os.path.exists(vault_path):
         conn = open_vault(vault_path)
@@ -251,65 +422,117 @@ def print_workspace_env(ir_dir: str, ledger_path: str, vault_path: str, facts_pa
             vcols = [r[1] for r in conn.execute("PRAGMA table_info(artefacts)").fetchall()]
             vcnt, vbytes = conn.execute("SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM artefacts").fetchone()
             vkinds = dict(conn.execute("SELECT kind, COUNT(*) FROM artefacts GROUP BY kind ORDER BY COUNT(*) DESC").fetchall())
-            sample = [r[0] for r in conn.execute("SELECT name FROM artefacts ORDER BY bytes DESC LIMIT 25").fetchall()]
+            sample = [r[0] for r in conn.execute("SELECT name FROM artefacts ORDER BY bytes DESC LIMIT 20").fetchall()]
         finally:
             conn.close()
-        print(f"\n### Artefact Vault (`{vault_path}`, auto-attached as `vault` in `ir.py sql`)")
-        print(f"- stored: {vcnt} artefacts ({vbytes} bytes), kinds={vkinds}")
+        header.append(f"\n### Artefact Vault (`{vault_path}`, auto-attached as `vault` in `ir.py sql`)")
+        header.append(f"- stored: {vcnt} artefacts ({vbytes} bytes), kinds={vkinds}")
         if sample:
             more = f" (+{vcnt - len(sample)} more; run `ir.py vault list`)" if vcnt > len(sample) else ""
-            print(f"- names: {', '.join(sample)}{more}")
-        print(f"- `vault.artefacts` columns: {', '.join(vcols)}")
+            header.append(f"- names: {', '.join(sample)}{more}")
+        header.append(f"- `vault.artefacts` columns: {', '.join(vcols)}")
     else:
-        print(f"\n### Artefact Vault (`{vault_path}`)")
-        print("- empty / not yet created (use `... | ir.py vault put --name LABEL --rec R#####` to store decoded payloads)")
+        header.append(f"\n### Artefact Vault (`{vault_path}`)")
+        header.append("- empty / not yet created (use `... | ir.py vault put --name LABEL --rec R#####` to store decoded payloads)")
 
-    print(f"\n### Workspace Files (`{ir_dir}`)")
-    hdir = os.path.join(ir_dir, "helpers")
-    if os.path.isdir(hdir):
-        hfiles = sorted(fn for fn in os.listdir(hdir) if not fn.startswith("_") and os.path.isfile(os.path.join(hdir, fn)))
-        if hfiles:
-            print("- `helpers/` (check before writing custom decoders/parsers):")
-            for fn in hfiles:
-                doc = _helper_summary(os.path.join(hdir, fn)) if fn.endswith(".py") else ""
-                if not doc:
-                    print(f"  - `{fn}`")
-                elif "\n" not in doc:
-                    print(f"  - `{fn}` — {doc}")
-                else:
-                    lines = doc.splitlines()
-                    print(f"  - `{fn}` — {lines[0]}")
-                    for dl in lines[1:]:
-                        if dl.strip():
-                            print(f"    {dl}")
+    cli_ref = [
+        "\n### Quick CLI Reference (`./.scratch/ir/tools/ir.py`)",
+        "- `ir.py slice ./.scratch/ir/chunks/chunk_c01.jsonl` # chunk summary + runs + top artefacts",
+        "- `ir.py rec --compact R00001 R00002 ...`            # fast 1-line unquoted metadata + preview (no disk I/O)",
+        "- `ir.py rec -u R00001 R00002 ...`                   # fast SQLite-only full URL-unquoted payloads (no .zst read)",
+        "- `ir.py rec R00001 R00002 ...`                      # full record + exact raw log line(s)",
+        "- `ir.py sql \"<SELECT ...>\" [--chunk <chunk.jsonl>] [--json]` # read-only SQL over `events`, `vault.artefacts` (+ `slice` view with `--chunk`)",
+        "- `ir.py sql --file ./.scratch/ir/queries/q.sql`     # run multi-line SQL from file (avoids shell quoting)",
+        "- `ir.py grep '<regex>' [--kind K] [--no-vault]`     # search events + vault text (warns on un-decoded blobs)",
+        "- `ir.py decode [R00001 ... | --all] [--to-vault]`   # decode b64/UTF-16LE/hex/gzip payloads",
+        "- `... | ir.py vault put --name LABEL --rec R00001`  # store decoded payload in vault.sqlite (auto-suffixes name collisions)",
+        "- `ir.py vault list [filter]` / `vault read <key> [--range A:B] [--grep PAT]` / `vault grep <pat>`",
+        "- `ir.py vault export <key> [--out FILE]`            # export defanged `.quarantine.<ext>` file if needed",
+        "- `ir.py verify <file.md> [--chunk ...] [--check-vault] [--check-secrets]`  # citations, coverage, vault names, secret-leak gate",
+        "- `ir.py assemble [--title STR] [--expect N]`        # deterministically assemble sections/NN_*.md -> IR_REPORT.md",
+    ]
+
+    # Reserve exact byte budget for always-present header + CLI reference; fill middle dynamically up to max_bytes
+    used = len("\n".join(header).encode("utf-8")) + len("\n".join(cli_ref).encode("utf-8")) + 128
+    rem = max(2048, max_bytes - used)
+
+    mid: list[str] = [f"\n### Workspace Files (`{ir_dir}`)"]
+    rem -= len(mid[-1].encode("utf-8")) + 1
+
+    # Always emit compact directory lines first (tables, chunks, findings, verify, sections, queries)
+    dir_lines: list[str] = []
     for subname in ("queries", "tables", "chunks", "findings", "verify", "sections"):
         sdir = os.path.join(ir_dir, subname)
         if os.path.isdir(sdir):
             sfiles = sorted(fn for fn in os.listdir(sdir) if os.path.isfile(os.path.join(sdir, fn)))
             if sfiles:
-                cap = 15 if subname == "queries" else 60
-                shown = sfiles[:cap]
-                more = f" (+{len(sfiles) - len(shown)} more)" if len(sfiles) > len(shown) else ""
-                print(f"- `{subname}/` ({len(sfiles)}): " + ", ".join(f"`{fn}`" for fn in shown) + more)
+                formatted = _format_dir_files(subname, sfiles)
+                if len(formatted) > 2000:
+                    shown = [f for f in sfiles[:10]]
+                    formatted = ", ".join(f"`{f}`" for f in shown) + f", ... (+{len(sfiles) - 10} more; list `./.scratch/ir/{subname}/`)"
+                dir_lines.append(f"- `{subname}/` ({len(sfiles)}): {formatted}")
+    dir_bytes = sum(len(l.encode("utf-8")) + 1 for l in dir_lines)
+    rem -= dir_bytes
 
+    # Split remaining budget cleanly between helpers/ and facts.md (only caps if total actually exceeds budget)
+    hdir = os.path.join(ir_dir, "helpers")
+    hfiles = sorted(fn for fn in os.listdir(hdir) if not fn.startswith("_") and os.path.isfile(os.path.join(hdir, fn))) if os.path.isdir(hdir) else []
     facts = load_facts(facts_path)
-    if facts:
-        print(f"\n### Case Facts (`{facts_path}`, cite as `F####`)")
-        for fid in sorted(facts, key=rid_num):
-            print(f"- `{fid}`: {facts[fid]}")
+    helper_blocks: list[str] = []
+    for fn in hfiles:
+        doc = _helper_summary(os.path.join(hdir, fn)) if fn.endswith(".py") else ""
+        if not doc:
+            helper_blocks.append(f"  - `{fn}`")
+        elif "\n" not in doc:
+            helper_blocks.append(f"  - `{fn}` — {doc}")
+        else:
+            lines = doc.splitlines()
+            helper_blocks.append("\n".join([f"  - `{fn}` — {lines[0]}"] + [f"    {dl}" for dl in lines[1:] if dl.strip()]))
+    fact_lines = [f"- `{fid}`: {facts[fid]}" for fid in sorted(facts, key=rid_num)]
 
-    print("\n### Quick CLI Reference (`./.scratch/ir/tools/ir.py`)")
-    print("- `ir.py slice ./.scratch/ir/chunks/chunk_c01.jsonl` # chunk summary + runs + top artefacts")
-    print("- `ir.py rec --compact R00001 R00002 ...`            # fast 1-line unquoted metadata + preview (no disk I/O)")
-    print("- `ir.py rec -u R00001 R00002 ...`                   # fast SQLite-only full URL-unquoted payloads (no .zst read)")
-    print("- `ir.py rec R00001 R00002 ...`                      # full record + exact raw log line(s)")
-    print("- `ir.py sql \"<SELECT ...>\" [--chunk <chunk.jsonl>] [--json]` # read-only SQL over `events`, `vault.artefacts` (+ `slice` view with `--chunk`)")
-    print("- `ir.py sql --file ./.scratch/ir/queries/q.sql`     # run multi-line SQL from file (avoids shell quoting)")
-    print("- `ir.py grep '<regex>' [--kind K] [--limit 40]`     # whole-ledger regex search (metadata + payload + decoded)")
-    print("- `... | ir.py vault put --name LABEL --rec R00001`  # store decoded payload in vault.sqlite (or `--in FILE`)")
-    print("- `ir.py vault list [filter]` / `vault read <key>`   # list vault or print text artefact in memory")
-    print("- `ir.py vault export <key> [--out FILE]`            # export defanged `.quarantine.<ext>` file if needed")
-    print("- `ir.py verify <file.md> [--chunk <chunk.jsonl>]`   # verify R#####/F#### citations + optional slice coverage")
+    h_need = sum(len(b.encode("utf-8")) + 1 for b in helper_blocks)
+    f_need = sum(len(l.encode("utf-8")) + 1 for l in fact_lines)
+    if h_need + f_need <= rem:
+        h_cap, f_cap = h_need, f_need
+    else:
+        # Give each half the remaining budget, letting whichever needs less donate its unused share
+        half = rem // 2
+        if h_need < half:
+            h_cap, f_cap = h_need, rem - h_need
+        elif f_need < half:
+            f_cap, h_cap = f_need, rem - f_need
+        else:
+            h_cap, f_cap = half, rem - half
+
+    if helper_blocks:
+        mid.append(f"- `helpers/` ({len(helper_blocks)}; check before writing custom decoders/parsers):")
+        used_h, shown_h = 0, 0
+        for blk in helper_blocks:
+            blen = len(blk.encode("utf-8")) + 1
+            if shown_h > 0 and used_h + blen > h_cap:
+                mid.append(f"  - ... (+{len(helper_blocks) - shown_h} more helpers; list `./.scratch/ir/helpers/`)")
+                break
+            mid.append(blk)
+            used_h += blen
+            shown_h += 1
+
+    mid.extend(dir_lines)
+
+    if fact_lines:
+        mid.append(f"\n### Case Facts (`{facts_path}`, {len(fact_lines)} total, cite as `F####`)")
+        used_f, shown_f = 0, 0
+        for fl in fact_lines:
+            flen = len(fl.encode("utf-8")) + 1
+            if shown_f > 0 and used_f + flen > f_cap:
+                mid.append(f"- ... (+{len(fact_lines) - shown_f} more facts; `read {facts_path}`)")
+                break
+            mid.append(fl)
+            used_f += flen
+            shown_f += 1
+
+    text = "\n".join(header + mid + cli_ref)
+    print(text)
+    print(f"[orientation: {len(text.encode('utf-8'))}B]")
 
 
 def load_facts(path: str) -> dict[str, str]:
@@ -341,6 +564,7 @@ def main():
     rec_p.add_argument("ids", nargs="+")
     rec_p.add_argument("-c", "--compact", action="store_true", help="One-line unquoted metadata + preview per record (fast, skips raw file reads)")
     rec_p.add_argument("-u", "--unquote", action="store_true", help="Print full URL-unquoted payload fields directly from SQLite (fast, skips raw file reads)")
+    rec_p.add_argument("--limit", type=int, default=16000, help="Max chars per printed payload/raw field (default: 16000; 0 = unlimited)")
     sub.add_parser("slice").add_argument("chunk_file")
     vp = sub.add_parser("vault")
     vsub = vp.add_subparsers(dest="vault_cmd", required=True)
@@ -351,16 +575,28 @@ def main():
     vput.add_argument("--in", dest="in_file", default=None, help="Read bytes from file instead of stdin")
     vls = vsub.add_parser("list")
     vls.add_argument("filter", nargs="?", default="")
+    vls.add_argument("--limit", type=int, default=200, help="Max artefacts printed (default: 200; 0 = unlimited)")
     vrd = vsub.add_parser("read")
     vrd.add_argument("key", help="sha256 prefix or artefact name")
+    vrd.add_argument("--range", dest="line_range", default=None, help="1-based line slice A:B (e.g. 1:120, 50:, :80)")
+    vrd.add_argument("--grep", dest="grep_pat", default=None, help="Case-insensitive regex line filter (prints L####: prefixes)")
     vrd.add_argument("--limit", type=int, default=32000, help="Max chars printed (default: 32000)")
+    vgr = vsub.add_parser("grep")
+    vgr.add_argument("pattern", help="Case-insensitive regex to search across all vaulted text artefacts")
+    vgr.add_argument("--limit", type=int, default=60, help="Max matching lines printed (default: 60)")
     vex = vsub.add_parser("export")
     vex.add_argument("key", help="sha256 prefix or artefact name")
     vex.add_argument("--out", default=None, help="Output file path (default: artefacts/exported/<stem>__<sha12>.quarantine.<ext>)")
     g = sub.add_parser("grep")
     g.add_argument("pattern")
     g.add_argument("--kind", default=None)
+    g.add_argument("--no-vault", action="store_true", help="Skip searching text artefacts in vault.sqlite")
     g.add_argument("--limit", type=int, default=40)
+    dec = sub.add_parser("decode")
+    dec.add_argument("ids", nargs="*", help="R##### record IDs to decode (or pass --all)")
+    dec.add_argument("--all", action="store_true", help="Sweep all active (is_wrapper=0) records in ledger.sqlite")
+    dec.add_argument("--to-vault", action="store_true", help="Store decoded raw bytes directly in vault.sqlite")
+    dec.add_argument("--limit", type=int, default=16000, help="Max chars printed per decoded preview (default: 16000; 0 = unlimited)")
     sq = sub.add_parser("sql")
     sq.add_argument("query", nargs="?", default=None, help="Read-only SQL against ledger.sqlite (events) + attached vault.sqlite (vault.artefacts); reads stdin if omitted")
     sq.add_argument("--chunk", default=None, help="Chunk JSONL file to expose as a read-only `slice` view scoped to that chunk's exact record IDs")
@@ -373,9 +609,19 @@ def main():
     v.add_argument("--min-cited", type=int, default=1, help="Minimum valid R##### citations required (default: 1)")
     v.add_argument("--chunk", default=None, help="Optional chunk JSONL to enforce slice coverage")
     v.add_argument("--min-coverage", type=float, default=0.8, help="Minimum slice coverage fraction when --chunk is set (default: 0.8)")
-    v.add_argument("--min-explicit", type=int, default=0, help="Minimum explicit (non-range) IDs in --chunk (default: 0)")
+    v.add_argument("--min-explicit", type=float, default=0, help="Minimum explicit (non-range) IDs in --chunk: 0<val<=1.0 as fraction, >1 as integer count (default: 0)")
     v.add_argument("--show-missing", type=int, default=0, metavar="N", help="Print up to N uncovered slice ranges (auto-enabled on coverage failure)")
+    v.add_argument("--check-vault", action="store_true", help="Flag slice-prefixed vault artefact names absent from vault.sqlite")
+    v.add_argument("--vault-pattern", default=None, help="Custom regex for --check-vault (default matches slice-prefixed names)")
+    v.add_argument("--check-secrets", action="store_true", help="Fail if cleartext credentials, bare 32-hex hashes, or credential base64 appear")
     v.add_argument("--append-evidence", action="store_true")
+    asm = sub.add_parser("assemble")
+    asm.add_argument("--sections", default=os.path.join(".scratch", "ir", "sections"))
+    asm.add_argument("--out", default=os.path.join(".scratch", "ir", "IR_REPORT.md"))
+    asm.add_argument("--verify-dir", default=os.path.join(".scratch", "ir", "verify"))
+    asm.add_argument("--title", default="Incident Response Report")
+    asm.add_argument("--expect", type=int, default=0, help="Require contiguous sections 01..N (default: 0 = all present)")
+    asm.add_argument("--allow-missing", action="store_true")
     sub.add_parser("stats")
     d = sub.add_parser("digest")
     d.add_argument("--findings", default=os.path.join(".scratch", "ir", "findings"))
@@ -417,9 +663,11 @@ def main():
                 data = sys.stdin.buffer.read()
             if not data:
                 sys.exit("FAIL: no input bytes to store in vault (pipe stdin or pass --in FILE)")
-            sha, n, kind, ext, created = vault_store(a.vault, data, a.name, a.rec, a.note)
+            sha, n, kind, ext, created, final_name, collided = vault_store(a.vault, data, a.name, a.rec, a.note)
             status = "stored" if created else "deduped (records merged)"
-            print(f"sha256={sha}  type={kind}/{ext}  bytes={n}  name={a.name!r}  ({status} in {a.vault})")
+            print(f"sha256={sha}  type={kind}/{ext}  bytes={n}  name={final_name!r}  ({status} in {a.vault})")
+            if collided:
+                print(f"NOTE: name collision on {a.name!r} — stored as {final_name!r} (canonical identity is sha256={sha[:12]})")
             return
         if not os.path.exists(a.vault):
             return print(f"no artefact vault at {a.vault}")
@@ -429,9 +677,45 @@ def main():
                 sha, name, kind, ext, n, recs_j, note, content, blob = find_vault_row(conn, a.key)
                 print(f"=== {name} ({kind}/{ext}, {n}B, sha256={sha}, recs={json.loads(recs_j)}) ===")
                 if kind == "text" and content is not None:
-                    print(content[: a.limit])
+                    lines = content.splitlines()
+                    lo, hi = 1, len(lines)
+                    if a.line_range:
+                        parts = a.line_range.split(":", 1)
+                        lo = max(1, int(parts[0])) if parts[0].strip() else 1
+                        hi = min(len(lines), int(parts[1])) if len(parts) > 1 and parts[1].strip() else len(lines)
+                    sliced = [(i, lines[i - 1]) for i in range(lo, hi + 1)]
+                    if a.grep_pat:
+                        grx = re.compile(a.grep_pat, re.I)
+                        sliced = [(i, l) for i, l in sliced if grx.search(l)]
+                        body = "\n".join(f"L{i:04d}: {l}" for i, l in sliced)
+                    elif a.line_range:
+                        body = "\n".join(f"L{i:04d}: {l}" for i, l in sliced)
+                    else:
+                        body = content
+                    out_txt = body[: a.limit]
+                    print(out_txt)
+                    if len(body) > a.limit or a.line_range or a.grep_pat:
+                        print(f"[printed={len(out_txt.encode('utf-8'))}B of {n}B ({len(sliced)}/{len(lines)} lines)]")
                 else:
                     print(f"[{kind}/{ext} payload — use `ir.py vault export {sha[:12]}` to write to disk if needed]")
+                return
+            if a.vault_cmd == "grep":
+                rx = re.compile(a.pattern, re.I)
+                rows = conn.execute(
+                    "SELECT sha256, name, records_json, content FROM artefacts WHERE kind = 'text' AND content IS NOT NULL ORDER BY name"
+                ).fetchall()
+                hits, arts_hit = 0, 0
+                for sha, vname, recs_j, content in rows:
+                    matched_here = False
+                    for lno, line in enumerate(content.splitlines(), 1):
+                        if rx.search(line):
+                            if not matched_here:
+                                arts_hit += 1
+                                matched_here = True
+                            hits += 1
+                            if hits <= a.limit:
+                                print(f"{sha[:12]} {vname} L{lno:04d} recs={json.loads(recs_j)[:3]} :: {line[:300]}")
+                print(f"[vault grep: {hits} line(s) across {arts_hit}/{len(rows)} text artefacts]")
                 return
             if a.vault_cmd == "export":
                 sha, name, kind, ext, n, recs_j, note, content, blob = find_vault_row(conn, a.key)
@@ -449,14 +733,18 @@ def main():
                 return
             flt = a.filter.lower()
             rows = conn.execute("SELECT sha256, name, kind, ext, bytes, records_json, note FROM artefacts ORDER BY bytes DESC").fetchall()
-            shown = 0
+            matched, shown = 0, 0
             for sha, name, kind, ext, n, recs_j, note in rows:
                 if flt and flt not in f"{sha} {name} {kind} {ext} {note}".lower():
                     continue
-                shown += 1
-                if shown <= 60:
+                matched += 1
+                if not a.limit or shown < a.limit:
+                    shown += 1
                     print(f"{sha[:12]}  {kind}/{ext}  {n}B  name={name!r}  recs={json.loads(recs_j)[:4]}")
-            print(f"[artefacts matched: {shown}]")
+            if matched > shown:
+                print(f"[artefacts matched: {matched} (showing {shown}; pass --limit 0 or a filter)]")
+            else:
+                print(f"[artefacts matched: {matched}]")
         finally:
             conn.close()
         return
@@ -618,9 +906,9 @@ def main():
                         v = r.get(k)
                         if v:
                             s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-                            print(f"    {k}: {unq(s)[:8000]}")
+                            print(f"    {k}: {_trunc(unq(s), a.limit)}")
                 else:
-                    show(root, r, raws.get(rid))
+                    show(root, r, raws.get(rid), limit=a.limit)
             elif rid in F:
                 if a.compact:
                     print(f"{rid}  CASE_FACT  :: {F[rid][:240]}")
@@ -709,9 +997,26 @@ def main():
         except sqlite3.Error as e:
             msg = str(e)
             hint = ""
-            m = re.search(r"no such column:\s*([A-Za-z_][A-Za-z0-9_]*)", msg)
-            if m:
-                hint = f"\n  hint: '{m.group(1)}' is not a top-level SQL column; query extra JSON keys via json_extract(raw_json, '$.{m.group(1)}') or run 'ir.py sql --schema'"
+            if "no such column" in msg.lower() or "no such table" in msg.lower():
+                h_lines = []
+                m = re.search(r"no such column:\s*([A-Za-z_][A-Za-z0-9_]*)", msg)
+                if m:
+                    h_lines.append(f"  hint: '{m.group(1)}' is not a top-level SQL column; query extra JSON keys via json_extract(raw_json, '$.{m.group(1)}')")
+                try:
+                    ecols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
+                    if ecols:
+                        h_lines.append(f"  events columns: {', '.join(ecols)}")
+                    srows = conn.execute("SELECT raw_json FROM events WHERE is_wrapper=0 LIMIT 3").fetchall() or conn.execute("SELECT raw_json FROM events LIMIT 3").fetchall()
+                    ekeys = sorted({k for (rj,) in srows for k in jloads(rj).keys()} - set(ecols))
+                    if ekeys:
+                        h_lines.append(f"  raw_json extra keys: {', '.join(ekeys)}")
+                    vcols = [r[1] for r in conn.execute("PRAGMA vault.table_info(artefacts)").fetchall()]
+                    if vcols:
+                        h_lines.append(f"  vault.artefacts columns: {', '.join(vcols)}")
+                except sqlite3.Error:
+                    pass
+                if h_lines:
+                    hint = "\n" + "\n".join(h_lines)
             sys.exit(f"FAIL: SQL error: {msg}{hint}")
         finally:
             conn.close()
@@ -732,7 +1037,7 @@ def main():
         return
 
     if a.mode == "grep":
-        rx, n = re.compile(a.pattern, re.I), 0
+        rx, n_ev, n_v, scanned_ev, encoded_ev, scanned_v = re.compile(a.pattern, re.I), 0, 0, 0, 0, 0
         def _grep_hay(r: dict) -> str:
             meta = " ".join(str(r.get(k)) for k in ("actor", "ua", "method", "status") if r.get(k) is not None)
             return f"{meta} {record_text(r, ' ')}".strip()
@@ -740,15 +1045,73 @@ def main():
         try:
             cur = conn.execute("SELECT raw_json FROM events WHERE kind = ? ORDER BY rid_num", (a.kind,)) if a.kind else conn.execute("SELECT raw_json FROM events ORDER BY rid_num")
             for (rj,) in cur:
+                scanned_ev += 1
                 r = jloads(rj)
                 hay = _grep_hay(r)
-                if rx.search(unq(hay)):
-                    n += 1
-                    if n <= a.limit:
-                        print(f"{r['id']} {r.get('ts')} {r.get('kind')} {r.get('status')}/{r.get('bytes')}B :: {hay[:300]}")
+                uhay = unq(hay)
+                if not r.get("decoded") and has_encoded_blob(uhay):
+                    encoded_ev += 1
+                if rx.search(uhay):
+                    n_ev += 1
+                    if n_ev <= a.limit:
+                        print(f"{r['id']} {r.get('ts')} {r.get('kind')} {r.get('status')}/{r.get('bytes')}B :: {uhay[:300]}")
         finally:
             conn.close()
-        print(f"[matches: {n}]")
+        if not a.no_vault and a.vault and os.path.exists(a.vault):
+            vconn = open_vault(a.vault)
+            try:
+                for sha, vname, recs_j, content in vconn.execute(
+                    "SELECT sha256, name, records_json, content FROM artefacts WHERE kind = 'text' AND content IS NOT NULL"
+                ):
+                    scanned_v += 1
+                    if rx.search(content):
+                        n_v += 1
+                        if (n_ev + n_v) <= a.limit + 20:
+                            hit_line = next((l.strip() for l in content.splitlines() if rx.search(l)), "")
+                            print(f"VAULT {sha[:12]} name={vname!r} recs={json.loads(recs_j)[:4]} :: {hit_line[:240]}")
+            finally:
+                vconn.close()
+        enc_note = f" | encoded_blob_events={encoded_ev} (0 matches does not prove absence inside un-decoded blobs)" if encoded_ev else ""
+        print(f"[matches: {n_ev + n_v} (events={n_ev}, vault={n_v}) | scanned: {scanned_ev} events, {scanned_v} vault texts{enc_note}]")
+        return
+
+    if a.mode == "decode":
+        if not a.all and not a.ids:
+            sys.exit("FAIL: provide R##### record IDs or --all")
+        if a.all:
+            conn = open_ledger_db(a.ledger)
+            try:
+                recs_iter = [(rid, jloads(rj)) for rid, rj in conn.execute("SELECT id, raw_json FROM events WHERE is_wrapper=0 ORDER BY rid_num")]
+            finally:
+                conn.close()
+        else:
+            found_map = fetch_ledger_by_ids(a.ledger, a.ids)
+            recs_iter = [(rid, found_map.get(rid)) for rid in a.ids]
+        decoded_n, stored_n, recs_hit = 0, 0, 0
+        for rid, r in recs_iter:
+            if r is None:
+                print(f"{rid}: not in ledger")
+                continue
+            blobs = decode_blobs_in_text(unq(record_text(r, " ")))
+            if not blobs:
+                continue
+            recs_hit += 1
+            if not a.all:
+                print(f"=== {rid} ===")
+            for idx, (label, data) in enumerate(blobs, 1):
+                decoded_n += 1
+                v_note = ""
+                if a.to_vault:
+                    sha, n, _, _, created, fname, _ = vault_store(a.vault, data, f"{rid}_{label}_{idx}", [rid], f"decoded:{label} from {rid}")
+                    if created:
+                        stored_n += 1
+                    v_note = f"  -> vault:{fname} (sha256={sha[:12]})"
+                if not a.all:
+                    txt = data.decode("utf-8", "replace")
+                    print(f"[{label}] {len(data)}B{v_note}")
+                    print(_trunc(txt, a.limit, "pass --to-vault or --limit 0"))
+        if a.all or a.to_vault:
+            print(f"[decoded={decoded_n} across {recs_hit} records" + (f" | new_in_vault={stored_n} -> {a.vault}" if a.to_vault else "") + "]")
         return
 
     if a.mode == "verify":
@@ -803,8 +1166,21 @@ def main():
                     print(f"uncovered: {len(missing)} ids -> " + ", ".join(fmt) + extra)
                 if frac < a.min_coverage:
                     sys.exit(f"FAIL: slice coverage {frac:.1%} < --min-coverage {a.min_coverage:.0%}")
-                if len(exp_c) < a.min_explicit:
-                    sys.exit(f"FAIL: explicit chunk citations {len(exp_c)} < --min-explicit {a.min_explicit}")
+                if a.min_explicit > 0:
+                    if a.min_explicit <= 1.0:
+                        exp_frac = len(exp_c) / len(c_ids)
+                        if exp_frac < a.min_explicit:
+                            sys.exit(f"FAIL: explicit chunk citations {len(exp_c)}/{len(c_ids)} ({exp_frac:.1%}) < --min-explicit {a.min_explicit:.0%}")
+                    elif len(exp_c) < int(a.min_explicit):
+                        sys.exit(f"FAIL: explicit chunk citations {len(exp_c)} < --min-explicit {int(a.min_explicit)}")
+        if a.check_vault:
+            ir_dir = os.path.dirname(os.path.abspath(a.ledger))
+            bad_v = find_bad_vault_names(text, a.vault, ir_dir, a.vault_pattern)
+            if bad_v:
+                print("INVALID VAULT NAMES: " + ", ".join(bad_v))
+                sys.exit(1)
+            print("vault_names: clean")
+        final_text = text
         if a.append_evidence and (valid or f_valid):
             L_sub = fetch_ledger_by_ids(a.ledger, valid)
             raws = raw_lines_batch(root, [L_sub[i] for i in valid if i in L_sub])
@@ -816,9 +1192,96 @@ def main():
                 lines.append("\n### Case Facts (Operator-Supplied)\n")
                 for i in f_valid:
                     lines.append(f"- **`{i}`**: {F[i][:600]}")
-            with open(a.file, "w", encoding="utf-8") as fh:
-                fh.write(text.rstrip() + "\n".join(lines) + "\n")
+            final_text = text.rstrip() + "\n".join(lines) + "\n"
+            with open(a.file, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(final_text)
             print(f"appended Evidence Appendix ({len(valid)} records, {len(f_valid)} facts)")
+        if a.check_secrets:
+            leaks = find_secret_leaks(final_text if a.append_evidence else raw_text)
+            if leaks:
+                extra = " (note: Evidence Appendix echoes raw log lines verbatim)" if a.append_evidence else ""
+                print(f"SECRET LEAKS{extra}:")
+                for kind, tok in leaks:
+                    print(f"  {kind}: {tok}")
+                sys.exit(1)
+            print("secret_gate: clean")
+        return
+
+    if a.mode == "assemble":
+        files = sorted(glob.glob(os.path.join(a.sections, "*.md")), key=lambda p: os.path.basename(p))
+        present = {}
+        for p in files:
+            m = re.match(r"^(\d{2})_", os.path.basename(p))
+            if not m:
+                print(f"WARN: skipping non-numbered section file {p}")
+                continue
+            present[m.group(1)] = p
+        if not present:
+            sys.exit(f"FAIL: no NN_*.md section files found in {a.sections}")
+        if a.expect > 0:
+            missing = [f"{i:02d}" for i in range(1, a.expect + 1) if f"{i:02d}" not in present]
+            if missing:
+                print("MISSING SECTIONS: " + ", ".join(missing))
+                if not a.allow_missing:
+                    sys.exit(1)
+        stats_lines = []
+        if os.path.exists(a.ledger):
+            conn = open_ledger_db(a.ledger)
+            try:
+                total, active, t0, t1, lo, hi = conn.execute(
+                    "SELECT COUNT(*), SUM(CASE WHEN is_wrapper=0 THEN 1 ELSE 0 END), "
+                    "MIN(ts), MAX(ts), MIN(id), MAX(id) FROM events"
+                ).fetchone()
+            finally:
+                conn.close()
+            stats_lines.append(
+                f"**Ledger:** `{a.ledger}` — {total:,} rows (`{lo}`..`{hi}`), "
+                f"{active or 0:,} active / {total - (active or 0):,} wrapper, window `{t0}` .. `{t1}`."
+            )
+        if a.vault and os.path.exists(a.vault):
+            vconn = open_vault(a.vault)
+            try:
+                vcnt = vconn.execute("SELECT COUNT(*) FROM artefacts").fetchone()[0]
+            finally:
+                vconn.close()
+            stats_lines.append(f"**Artefacts:** {vcnt:,} entries in `{a.vault}` (read via `ir.py vault read <key>`; never executed).")
+        vfiles = sorted(glob.glob(os.path.join(a.verify_dir, "chunk_*.json")))
+        if vfiles:
+            vtally = collections.Counter()
+            for vf in vfiles:
+                try:
+                    for v_ in json.load(open(vf, encoding="utf-8")).get("verdicts", []):
+                        vtally[v_.get("status", "UNKNOWN")] += 1
+                except Exception:
+                    pass
+            if vtally:
+                stats_lines.append(
+                    f"**Adjudication:** {len(vfiles)} verdict files, {sum(vtally.values())} claims ("
+                    + " / ".join(f"{vtally[k]} {k}" for k in sorted(vtally)) + ")."
+                )
+        rows_tbl = [f"| {k} | `{present[k].replace(os.sep, '/')}` | {os.path.getsize(present[k]):,} B |" for k in sorted(present)]
+        marker = "\n\n---\n\n## Evidence Appendix (Auto-Verified)"
+        body = []
+        for k in sorted(present):
+            txt = open(present[k], encoding="utf-8", errors="replace").read()
+            if marker in txt:
+                print(f"WARN: stripping embedded Evidence Appendix from {present[k]}")
+                txt = txt.split(marker, 1)[0]
+            body.append(txt.rstrip() + "\n")
+        head = (
+            f"# {a.title}\n\n"
+            + ("\n".join(stats_lines) + "\n\n" if stats_lines else "")
+            + "Assembled deterministically by `ir.py assemble`. "
+            + "Validate with `ir.py verify ./.scratch/ir/IR_REPORT.md --check-vault --check-secrets --append-evidence` and `ir.py audit-disk`.\n\n"
+            + "| § | File | Size |\n| :-- | :--- | ---: |\n"
+            + "\n".join(rows_tbl)
+            + "\n\n---\n"
+        )
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        with open(a.out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(head + "\n" + "\n".join(body))
+        print(f"assembled {a.out}: {os.path.getsize(a.out):,} B from {len(present)} sections")
+        return
 
 
 if __name__ == "__main__":

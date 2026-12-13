@@ -35,10 +35,10 @@ path named in your task (`./.scratch/ir/verify/<slice>.json`).
 
 ## Toolchain
 
-* **Evidence tools:** `./.scratch/ir/tools/ir.py` (`orientation`, `rec [--compact]`, `sql [--file|--schema|--json]`,
-  `grep`, `vault {list|read}`, `verify`). Check `./.scratch/ir/helpers/` before re-implementing
-  decoders. Do not read `tools/` source code or re-run Stage 2 `verify_findings.py` — use `--help`
-  or `ir.py sql --schema` if needed.
+* **Evidence tools:** `./.scratch/ir/tools/ir.py` (`orientation`, `rec [--compact|-u]`, `decode`,
+  `sql [--chunk|--file|--schema|--json]`, `grep`, `vault {list|read|grep}`, `verify`). Check
+  `./.scratch/ir/helpers/` before re-implementing decoders. Do not read `tools/` source code or
+  re-run Stage 2 `verify_findings.py` — use `--help` or `ir.py sql --schema` if needed.
 * **CLI utilities:** `python3`, `duckdb`, `rg`, `jq`, `mlr`.
 * **Efficiency:** Batch all independent checks into one `ir.py rec --compact <IDs>` or `ir.py sql`
   call (auto-attaches `events` + `vault.artefacts` read-only). For multi-line SQL or patterns, write
@@ -49,23 +49,37 @@ path named in your task (`./.scratch/ir/verify/<slice>.json`).
 
 1. **Orient & check IDs in one parallel turn:** In Turn 1, issue these calls together in parallel
    (not serially): `read ./.scratch/ir/IR_CONTRACT.md`, `ir.py orientation` (live schemas, vault
-   summary, `helpers/`, `facts.md`), `read <findings_file>`, and `ir.py verify <findings_file>`
-   (with `--chunk <exact_chunk_path>` if provided in your task).
+   summary, `helpers/`, `facts.md` — `read facts.md` directly only if `orientation` shows `+N more facts`),
+   `read <findings_file>`, and `ir.py verify <findings_file>` (with `--chunk <exact_chunk_path>`
+   if provided in your task).
 2. **Verify quotes & attribution:** Batch-fetch cited records with `ir.py rec ...` (or
    `ir.py rec --compact ...` for metadata/counts) and confirm each claim's quoted string, timestamp,
    and size match that record's raw line or decoded fields (watch for cross-lane misattribution).
+   * **Check named references exist, not just IDs:** confirm every vault artefact name the lane
+     cites actually exists (`ir.py vault list`, or `./.scratch/ir/tables/vault_artefacts.csv`) and
+     that every `F####` appears in `facts.md`. Lanes routinely invent plausible artefact names such as
+     `c1NN_inline_gz_<sha>`; treat `sha256` + `records_json` as the provenance and the name as a label,
+     and return `UNSUPPORTED` with the correct holder when a name is fabricated.
 3. **Re-run counts, ranges & negative checks:** Trust `ir.py verify --chunk` for slice membership
    and coverage (do not re-parse `chunk_*.jsonl` IDs manually). Bundle count checks, collapsed-range
    spot-checks (`R#####..R#####`), and broader `Checked and absent` re-runs into one multi-statement
    `./.scratch/ir/queries/verify_<slice>.sql` file and run `ir.py sql --file`.
+   * **Absence claims must be corpus-wide.** Never accept (or report) "X never occurs" from a
+     slice-bounded search: re-run over the whole `events` table, `is_wrapper` stated explicitly,
+     **percent-encoded and otherwise obfuscated variants included** (a tool name that exists only
+     inside base64/gzip payloads is not absent). Likewise check one record either side of the slice
+     boundary before endorsing "no twin row", "never executed", or "first occurrence".
 4. **Stress-test against traps:** Try to falsify headline claims against the numbered **Known
    Traps** in `IR_CONTRACT.md` (at minimum: volume/metadata vs. proven content, organic/scheduled
    baselines, provisional lane negatives, and ingest-filter blind spots).
 5. **Assign strict verdicts:** Label each claim `CONFIRMED` (IDs, quotes, counts, and raw telemetry
    directly establish it), `PLAUSIBLE` (citations accurate, but conclusion relies on inference), or
    `UNSUPPORTED` (invalid ID, misquote, wrong count, contradicted, or overclaimed).
-6. **Write early, then refine:** Write valid JSON to your target path early, then update as deeper
-   checks finish. A missing or invalid JSON file is a failure.
+6. **Write early, then refine:** Write valid JSON to your target path early, then rewrite the
+   **complete** file after each adjudicated claim (never append fragments), so a timeout leaves
+   usable partial state. If you run out of time, mark the file's coverage honestly — list which
+   claims you adjudicated and which you did not — so the parent can quarantine it as provisional
+   rather than reading it as complete adjudication. A missing or invalid JSON file is a failure.
 
 ## Output
 

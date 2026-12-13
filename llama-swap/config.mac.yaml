@@ -1,0 +1,189 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mostlygeek/llama-swap/refs/heads/main/config-schema.json
+# ==============================================================================
+# PROFILE: Apple Silicon Mac Studio 128GB (Unified Memory & Metal)
+# Remember to set: sudo sysctl -w iogpu.wired_limit_mb=118000
+# ==============================================================================
+host: "0.0.0.0"
+port: 8080
+globalTTL: 0
+includeAliasesInList: true
+healthCheckTimeout: 600
+captureBuffer: 20
+
+# ==============================================================================
+# MACROS & ENVIRONMENT ALIASES
+# ==============================================================================
+macros:
+  llama-server: "/opt/homebrew/bin/llama-server --port ${PORT}"
+  gemma_template: "--chat-template-file ${env.HOME}/llama-swap/gemma4.jinja"
+
+  threads: 12           # 12 Performance Cores
+  threads_batch: 12     # Symmetrical prefill threads on M-series
+  batch: 2048
+  ubatch: 2048
+  parallel_slots: 1
+
+  ctx: 131072
+  ctx_long: 262144
+  maxTokens: 32768
+  ctk: q8_0
+  ctv: q8_0
+  fa: on
+
+  hw_args: "-t ${threads} -tb ${threads_batch} -b ${batch} -ub ${ubatch} -lm mmap+mlock -lzm off -bs"
+  ocr_hw_args: "-t ${threads} -tb ${threads_batch} -b ${batch} -ub ${ubatch} -lm mmap+mlock -lzm off -bs --mmproj-offload"
+  kv_args: "--kv-unified --parallel ${parallel_slots}"
+
+  default_args: "--ctx-size ${ctx} -ctk ${ctk} -ctv ${ctv} -fa ${fa} ${hw_args} ${kv_args} --jinja"
+  long_args: "--ctx-size ${ctx_long} -n ${maxTokens} -ctk ${ctk} -ctv ${ctv} -fa ${fa} ${hw_args} ${kv_args} --jinja"
+
+# ==============================================================================
+# MODELS
+# ==============================================================================
+models:
+
+# --- DAILY DRIVER (FAST MOE) ---
+  qwen4-35b-a3b:
+    name: "Unsloth Qwen 4 35B A3B"
+    description: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: true
+      context: ${ctx_long}
+    metadata:
+      reasoning: true
+      maxTokens: 32768
+      thinkingLevelMap:
+        off: "none"
+        minimal: null
+        low: "low"
+        medium: "medium"
+        high: "xhigh"
+    cmd: |
+      ${llama-server}
+      ${long_args}
+      -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL
+      --spec-type draft-mtp
+      --spec-draft-p-min 0.75
+      --spec-draft-n-max 3
+
+# --- FLAGSHIP / HEAVY (125B MOE) ---
+  qwen3.8-flash-next:
+    name: "Unsloth Qwen 3.8 Flash Next"
+    description: "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS"
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: true
+      context: ${ctx_long}
+    metadata:
+      reasoning: true
+      maxTokens: 32768
+      thinkingLevelMap:
+        off: "none"
+        minimal: null
+        low: "low"
+        medium: "medium"
+        high: "xhigh"
+    cmd: |
+      ${llama-server}
+      ${long_args}
+      -hf unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS
+      --spec-type draft-mtp
+      --spec-draft-p-min 0.75
+      --spec-draft-n-max 3
+
+# --- AUDIO / LIGHTWEIGHT ---
+  gemma4-12b:
+    name: "Unsloth Gemma 4 12B"
+    description: "unsloth/gemma-4-12b-it-qat-GGUF:UD-Q4_K_XL"
+    capabilities:
+      in: ["text", "image", "audio"]
+      out: ["text"]
+      tools: true
+      context: ${ctx}
+    metadata:
+      reasoning: true
+      maxTokens: 16384
+      thinkingLevelMap:
+        off: "none"
+        minimal: null
+        low: null
+        medium: "medium"
+        high: null
+    cmd: |
+      ${llama-server}
+      ${default_args}
+      ${gemma_template}
+      -hf unsloth/gemma-4-12b-it-qat-GGUF:UD-Q4_K_XL
+      --spec-type draft-mtp
+      --spec-draft-p-min 0.75
+      --spec-draft-n-max 3
+
+# ==============================================================================
+# RESEARCH & ABLITERATED MODELS (PLACEHOLDERS)
+# ==============================================================================
+
+# ==============================================================================
+# OCR & DOCUMENT PARSING MODELS
+# ==============================================================================
+
+  lightonocr3_4b:
+    name: "LightOnOCR 3 4B"
+    description: "prithivMLmods/LightOnOCR-3-4B-GGUF:Q8_0"
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: false
+      context: 65536
+    metadata:
+      reasoning: false
+      maxTokens: 12288
+    cmd: |
+      ${llama-server}
+      --ctx-size 65536 -n 12288 -ctk ${ctk} -ctv ${ctv} -fa ${fa} ${ocr_hw_args} --kv-unified --parallel 4 --cache-reuse 64 --jinja
+      --reasoning off
+      -hf prithivMLmods/LightOnOCR-3-4B-GGUF:Q8_0
+
+  lightonocr3_08b:
+    name: "LightOnOCR 3 0.8B"
+    description: "prithivMLmods/LightOnOCR-3-0.8B-GGUF:Q8_0"
+    capabilities:
+      in: ["text", "image"]
+      out: ["text"]
+      tools: false
+      context: 65536
+    metadata:
+      reasoning: false
+      maxTokens: 12288
+    cmd: |
+      ${llama-server}
+      --ctx-size 65536 -n 12288 -ctk ${ctk} -ctv ${ctv} -fa ${fa} ${ocr_hw_args} --kv-unified --parallel 4 --cache-reuse 64 --jinja
+      --reasoning off
+      -hf prithivMLmods/LightOnOCR-3-0.8B-GGUF:Q8_0
+
+# ==============================================================================
+# RESOURCE SWAP MATRIX CONCURRENT ROUTING
+# ==============================================================================
+matrix:
+  vars:
+    g12:   gemma4-12b
+    q4:    qwen4-35b-a3b
+    qfn:   qwen3.8-flash-next
+    ocr4:  lightonocr3_4b
+    ocr08: lightonocr3_08b
+
+  evict_costs:
+    qfn:   95  # Qwen 3.8 Flash Next 125B (~98 GB @ 256k) - MUST run exclusive
+    q4:    60  # Qwen 4 35B A3B (~35 GB)
+    g12:   15  # Gemma 4 12B (~10 GB)
+    ocr4:  10  # LightOnOCR 3 4B (~5 GB)
+    ocr08:  5  # LightOnOCR 3 0.8B (~1 GB)
+
+  sets:
+    # 1. Qwen4 + Gemma 12B helper
+    daily_pair: "q4 & g12"
+
+    # 2. Qwen4 or Gemma 12B paired with OCR
+    ocr_pair: "(q4 | g12) & (ocr4 | ocr08)"

@@ -29,8 +29,8 @@ OMIT_IN_CHUNK = {"log", "ln", "ln_end", "offset", "is_wrapper"}
 
 def compact(r: dict, sigs: list | None = None) -> dict:
     out = {k: v for k, v in r.items() if k not in OMIT_IN_CHUNK and v is not None}
-    if r.get("ua"):
-        out["ua"] = str(r["ua"])[:32]
+    if r.get("ua") and len(str(r["ua"])) > 256:
+        out["ua"] = str(r["ua"])[:253] + "..."
     if sigs:
         out["high_signal"] = sigs
     return out

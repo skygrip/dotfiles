@@ -47,7 +47,8 @@ You write **one section** of the incident report.
 
 1. **Orient & gather inputs in one parallel turn:** In Turn 1, issue your orientation reads
    together in parallel (not serially): `read ./.scratch/ir/IR_CONTRACT.md`, `ir.py orientation`
-   (live schemas, vault summary, workspace file listings, `facts.md`), `read ./.scratch/ir/rollup.json`,
+   (live schemas, vault summary, workspace listings, `facts.md` — `read facts.md` directly only if
+   `orientation` shows `+N more facts`), `read ./.scratch/ir/rollup.json`,
    `read ./.scratch/ir/tables/targets.csv`, and the template/findings/verdicts named in your task.
 2. **Preserve epistemic labels:** Carry the verification status (`CONFIRMED`, `PLAUSIBLE`,
    `UNSUPPORTED`, or `UNVERIFIED`) on every load-bearing claim. Never promote `PLAUSIBLE` to
@@ -59,19 +60,36 @@ You write **one section** of the incident report.
    `R#####`/`F####` IDs.
 4. **Resolve conflicts transparently:** Where analysts disagree, present both readings and state
    which the evidence supports and why.
-5. **Write early, verify without appending:** Write a complete draft of your section early, refine
-   it, and validate citations with `ir.py verify <section.md>`. Never pass `--append-evidence` on
-   partial sections — only the parent appends the Evidence Appendix to the final `IR_REPORT.md`. A
-   missing file is a failure.
+5. **Write early, verify without appending:** Write a complete draft of your section early — the
+   file must exist within your first ~4 turns — then refine it, and validate citations with
+   `ir.py verify <section.md>`. Never pass `--append-evidence` on partial sections — only the parent
+   appends the Evidence Appendix to the final `IR_REPORT.md`. A missing file is a failure: a good
+   analysis that never reaches disk is worth nothing, so if you are running long, ship the draft you
+   have with explicit **Unresolved** gaps rather than perfecting it in memory.
+6. **Respect your input budget:** If your task lists registers, tables, verdict JSONs, or finished
+   sections as inputs, they are your complete evidence — do **not** go hunting through `findings/*.md`
+   or the ledger, and do not re-derive counts that a register already carries (cite the register and
+   its query file instead). If the listed inputs are too large to read in one turn, extract what you
+   need with `jq`/`mlr`/`rg` into a section-prefixed file under `./.scratch/ir/queries/` and work from
+   that; never pull a dozen verdict files or raw chunk files into context wholesale.
+7. **Naming integrity:** Use only artefact names that exist in `./.scratch/ir/tables/vault_artefacts.csv`
+   (check with `ir.py vault list`) and only `F####` IDs listed in `./.scratch/ir/facts.md`. Never coin
+   an artefact name or fact ID — reference a payload by `sha256` + source `R#####` + vault name, and if
+   you need an analyst grouping label use a clearly distinct prefix (e.g. `FAM-001`) so it cannot be
+   mistaken for a case fact. Where another lane cited a name that does not exist, say so explicitly as
+   a correction instead of repeating it.
 
 ## Output
 
 Write one Markdown section file to the path given in your task, ready to concatenate into
 `IR_REPORT.md`:
 
-* Follow the numbered headings in `references/report_template.md` for your assigned sections (or,
-  for custom sections, open with a short **Summary**, provide cited **Detail**, and note any
-  **Unresolved** conflicts or gaps).
+* Use the heading number and exact heading text given in your task, numbered in **report order**
+   (cite the template section as a parenthetical if useful, e.g. `## 13. … (report template §5)`) so
+   the parent can concatenate sections without renumbering. For custom sections, open with a short
+   **Summary**, provide cited **Detail**, and note any **Unresolved** conflicts or gaps.
+* State who produced the section when it is a synthesis of pre-adjudicated material, and name the
+   register/verdict files that carry each claim, so provenance survives assembly.
 * Carry inline `R#####` / `F####` citations and verification status labels (`CONFIRMED` /
   `PLAUSIBLE` / `UNSUPPORTED` / `UNVERIFIED`) on every load-bearing claim.
 
