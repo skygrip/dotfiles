@@ -55,7 +55,7 @@ models:
       reasoning: true
       maxTokens: 32768
       thinkingLevelMap:
-        off: "off"
+        off: "none"
         minimal: null
         low: "low"
         medium: "high"
