@@ -372,10 +372,76 @@ export function isPiClipboardImagePath(targetPath: string): boolean {
 }
 
 /**
- * Checks if a path is exempted for read-only inspection (global skills, Pi's own docs/package, or Pi clipboard image pastes).
+ * Checks if a target path is inside Pi's subagent artifact or chain-run storage directories:
+ * - Session-scoped: `<agentDir>/sessions/<session-slug>/(subagent-artifacts|chain-runs)/...`
+ * - Temp-scoped: `<tempDir>/(pi-subagents-<scope>|pi-chain-runs)/...`
+ * Never matches sibling session transcripts, `auth.json`, or arbitrary temp files.
+ */
+export function isPiSubagentArtifactPath(targetPath: string): boolean {
+  if (!targetPath) return false;
+
+  const home = os.homedir().replace(/\\/g, "/").toLowerCase();
+  const norm = normalizePath(targetPath).toLowerCase();
+
+  const sessionDirs = [`${home}/.pi/agent/sessions`];
+  try {
+    if (typeof getAgentDir === "function") {
+      const customSessions = `${normalizePath(getAgentDir()).toLowerCase()}/sessions`;
+      if (!sessionDirs.includes(customSessions)) {
+        sessionDirs.push(customSessions);
+      }
+    }
+  } catch {
+    // Fallback to default ~/.pi/agent/sessions if getAgentDir fails
+  }
+
+  for (const sessionsDir of sessionDirs) {
+    const prefix = `${sessionsDir}/`;
+    if (norm.startsWith(prefix)) {
+      const rel = norm.slice(prefix.length);
+      if (/^[^/]+\/(?:subagent-artifacts|chain-runs)(?:\/.*)?$/.test(rel)) {
+        return true;
+      }
+    }
+  }
+
+  const tempDirs = new Set([
+    normalizePath(os.tmpdir()).toLowerCase(),
+    `${home}/appdata/local/temp`,
+    "/tmp"
+  ]);
+
+  for (const tempDir of tempDirs) {
+    const prefix = `${tempDir}/`;
+    if (norm.startsWith(prefix)) {
+      const rel = norm.slice(prefix.length);
+      if (/^(?:pi-subagents-[a-z0-9._-]+|pi-chain-runs)(?:\/.*)?$/.test(rel)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Checks if a path is exempted for read-only inspection (global skills, Pi's own docs/package, Pi clipboard image pastes, or Pi subagent artifacts).
  */
 export function isReadExemptPath(targetPath: string): boolean {
-  return isGlobalSkillPath(targetPath) || isPiDocsOrPackagePath(targetPath) || isPiClipboardImagePath(targetPath);
+  return (
+    isGlobalSkillPath(targetPath) ||
+    isPiDocsOrPackagePath(targetPath) ||
+    isPiClipboardImagePath(targetPath) ||
+    isPiSubagentArtifactPath(targetPath)
+  );
+}
+
+/**
+ * Checks if a path is exempted for out-of-workspace writes/edits (Pi subagent artifacts & chain runs).
+ * Credential and sensitive system path checks still run before this exemption.
+ */
+export function isWriteExemptPath(targetPath: string): boolean {
+  return isPiSubagentArtifactPath(targetPath);
 }
 
 const SHELL_MUTATION_REGEX = /(?:^|[\s;|&()])(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|install|dd|shred|unlink|truncate|tee|Remove-Item|ri|del|erase|rd|Move-Item|mi|move|Copy-Item|cpi|copy|New-Item|ni|Set-Content|sc|Add-Content|ac|Clear-Content|clc|Out-File|Rename-Item|rni|ren)\b|\bsed\s+(?:-[a-zA-Z]*i|--in-place)\b|(?:^|[^<>&\d-])>{1,2}(?![>&=])/i;
@@ -562,7 +628,10 @@ export default function (pi: ExtensionAPI) {
           break;
         }
 
-        if (isOutsideWorkspace(token, workspace) && (mutatingShell || !isReadExemptPath(token))) {
+        if (
+          isOutsideWorkspace(token, workspace) &&
+          (mutatingShell ? !isWriteExemptPath(token) : !isReadExemptPath(token))
+        ) {
           if (!ctx.hasUI || !ctx.ui) {
             return {
               block: true,
@@ -694,7 +763,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       // 2. Out of Workspace Confinement
-      if (isOutsideWorkspace(targetPath, workspace)) {
+      if (isOutsideWorkspace(targetPath, workspace) && !isWriteExemptPath(targetPath)) {
         if (!ctx.hasUI || !ctx.ui) {
           return {
             block: true,

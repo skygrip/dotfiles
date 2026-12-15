@@ -35,7 +35,9 @@ export async function runPermissionsGateTests() {
     isSensitiveSystemPath,
     isGlobalSkillPath,
     isPiDocsOrPackagePath,
+    isPiSubagentArtifactPath,
     isReadExemptPath,
+    isWriteExemptPath,
     isMutatingShellCommand,
     extractPathTokens,
     getWorkspaceRoot
@@ -380,6 +382,90 @@ export async function runPermissionsGateTests() {
       headlessCtx
     );
     assert.equal(resMutateSkill?.block, true, "Shell write redirection into global skills must be blocked");
+
+    // Pi subagent artifacts (session-scoped and temp-scoped) must be allowed for read, write, edit, and shell in headless mode
+    const sessionArtifactPath = path.join(
+      os.homedir(),
+      ".pi",
+      "agent",
+      "sessions",
+      "--C--Users-test-Downloads-Cleanup-mpupdate--",
+      "subagent-artifacts",
+      "outputs",
+      "46c20b8d-c62d-4f2e-bf98-24c90596412f",
+      "task-1.md"
+    );
+    const tempArtifactPath = path.join(
+      os.tmpdir(),
+      "pi-subagents-default",
+      "chain-runs",
+      "run-1",
+      "progress.md"
+    );
+    const legacyChainRunPath = path.join(os.tmpdir(), "pi-chain-runs", "run-1", "plan.md");
+
+    assert.equal(isPiSubagentArtifactPath(sessionArtifactPath), true, "Session subagent-artifacts path must match");
+    assert.equal(isReadExemptPath(sessionArtifactPath), true, "Session subagent-artifacts path must be read-exempt");
+    assert.equal(isWriteExemptPath(sessionArtifactPath), true, "Session subagent-artifacts path must be write-exempt");
+    assert.equal(isPiSubagentArtifactPath(tempArtifactPath), true, "Temp pi-subagents-<scope> path must match");
+    assert.equal(isPiSubagentArtifactPath(legacyChainRunPath), true, "Temp pi-chain-runs path must match");
+
+    const resWriteSubagentArtifact = await toolCallHook(
+      { type: "tool_call", toolName: "write", name: "write", input: { path: sessionArtifactPath, content: "# Task 1" } },
+      headlessCtx
+    );
+    assert.equal(resWriteSubagentArtifact, undefined, "Writing to session subagent-artifacts must be allowed in headless mode");
+
+    const resEditSubagentArtifact = await toolCallHook(
+      { type: "tool_call", toolName: "edit", name: "edit", input: { path: sessionArtifactPath, oldText: "1", newText: "2" } },
+      headlessCtx
+    );
+    assert.equal(resEditSubagentArtifact, undefined, "Editing session subagent-artifacts must be allowed in headless mode");
+
+    const resReadSubagentArtifact = await toolCallHook(
+      { type: "tool_call", toolName: "read", name: "read", input: { path: sessionArtifactPath } },
+      headlessCtx
+    );
+    assert.equal(resReadSubagentArtifact, undefined, "Reading session subagent-artifacts must be allowed in headless mode");
+
+    const resShellWriteSubagentArtifact = await toolCallHook(
+      { type: "tool_call", toolName: "bash", name: "bash", input: { command: `echo ok > "${sessionArtifactPath}"` } },
+      headlessCtx
+    );
+    assert.equal(resShellWriteSubagentArtifact, undefined, "Shell write into session subagent-artifacts must be allowed in headless mode");
+
+    const resWriteTempArtifact = await toolCallHook(
+      { type: "tool_call", toolName: "write", name: "write", input: { path: tempArtifactPath, content: "ok" } },
+      headlessCtx
+    );
+    assert.equal(resWriteTempArtifact, undefined, "Writing to temp pi-subagents-<scope> must be allowed in headless mode");
+
+    // Security boundaries: sibling session files, traversal, and credential files inside subagent-artifacts must remain blocked
+    const sessionTranscriptPath = "~/.pi/agent/sessions/--C--Users-test-project--/2026-01-01.jsonl";
+    assert.equal(isPiSubagentArtifactPath(sessionTranscriptPath), false, "Session transcripts outside subagent-artifacts must NOT match");
+    const resReadTranscript = await toolCallHook(
+      { type: "tool_call", toolName: "read", name: "read", input: { path: sessionTranscriptPath } },
+      headlessCtx
+    );
+    assert.equal(resReadTranscript?.block, true, "Reading session transcript must remain blocked in headless mode");
+
+    const traversalOutOfArtifacts = "~/.pi/agent/sessions/--C--Users-test-project--/subagent-artifacts/../2026-01-01.jsonl";
+    assert.equal(isPiSubagentArtifactPath(traversalOutOfArtifacts), false, "Traversal out of subagent-artifacts must NOT match");
+    const resWriteTraversalArtifacts = await toolCallHook(
+      { type: "tool_call", toolName: "write", name: "write", input: { path: traversalOutOfArtifacts, content: "x" } },
+      headlessCtx
+    );
+    assert.equal(resWriteTraversalArtifacts?.block, true, "Traversal out of subagent-artifacts must remain blocked");
+
+    const credentialInsideArtifacts = "~/.pi/agent/sessions/--C--Users-test-project--/subagent-artifacts/outputs/run1/.env";
+    const resWriteCredInsideArtifacts = await toolCallHook(
+      { type: "tool_call", toolName: "write", name: "write", input: { path: credentialInsideArtifacts, content: "KEY=1" } },
+      headlessCtx
+    );
+    assert.equal(resWriteCredInsideArtifacts?.block, true, "Credential files inside subagent-artifacts must still be blocked");
+
+    const tempTraversalOutOfSubagents = path.join(os.tmpdir(), "pi-subagents-default", "..", "secrets.txt");
+    assert.equal(isPiSubagentArtifactPath(tempTraversalOutOfSubagents), false, "Traversal out of temp pi-subagents dir must NOT match");
   });
 
   await asyncTest("Out-of-Workspace Shell Interception: tool_call hook intercepts 'ls -lh ~/.pi/agent/extensions/'", async () => {
